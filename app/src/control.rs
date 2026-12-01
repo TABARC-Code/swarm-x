@@ -11,9 +11,34 @@ use anyhow::Result;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 use swarm_core::node::{Delivery, NodeHandle, PostsResult};
 use swarm_core::peers::{self, Peer};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::time::{timeout, timeout_at, Instant};
+
+const MAX_CONTROL_CLIENTS: usize = 32;
+const COMMAND_BYTES: usize = 128;
+const FIELD_BYTES: usize = 64 * 1024;
+const AVATAR_FIELD_BYTES: usize = ((swarm_core::profile::MAX_AVATAR_BYTES + 2) / 3) * 4 + 2;
+const REQUEST_TIME: Duration = Duration::from_secs(10);
+const WRITE_TIME: Duration = Duration::from_secs(10);
+
+// A line must end with a newline, including when the client closes its
+// end of the connection. The limit includes the line ending.
+async fn read_control_line<R: AsyncBufRead + Unpin>(reader: &mut R, line: &mut String, max: usize, deadline: Instant) -> Result<()> {
+    let mut bounded = reader.take((max + 1) as u64);
+    let n = timeout_at(deadline, bounded.read_line(line)).await??;
+    anyhow::ensure!(n <= max && line.ends_with('\n'), "invalid or incomplete control request");
+    Ok(())
+}
+
+async fn answer_control(stream: &mut ipc::ServerStream, response: &str) -> Result<()> {
+    timeout(WRITE_TIME, stream.write_all(response.as_bytes())).await??;
+    ipc::finish(stream).await;
+    Ok(())
+}
 
 /// Local IPC for other `swarm` commands on this device, so they act
 /// through the running node instead of on their own: one request per
@@ -72,6 +97,7 @@ async fn serve_at(dir: PathBuf, node: NodeHandle) {
             return;
         }
     };
+    let clients = Arc::new(tokio::sync::Semaphore::new(MAX_CONTROL_CLIENTS));
     loop {
         let stream = match listener.accept().await {
             Ok(stream) => stream,
@@ -80,8 +106,10 @@ async fn serve_at(dir: PathBuf, node: NodeHandle) {
                 continue;
             }
         };
+        let Ok(permit) = clients.clone().try_acquire_owned() else { continue };
         let node = node.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let _ = handle_control_connection(stream, node).await;
         });
     }
@@ -107,11 +135,11 @@ fn peer_on_file(node: &NodeHandle, name: &str) -> Option<Peer> {
     peers::find(&all, name).ok().cloned()
 }
 
-async fn handle_control_connection(stream: ipc::ServerStream, node: NodeHandle) -> Result<()> {
-    let mut reader = BufReader::new(stream);
+async fn read_control_request<R: AsyncBufRead + Unpin>(reader: &mut R, deadline: Instant) -> Result<(String, Vec<String>)> {
     let mut lines = Vec::new();
     let mut tag = String::new();
-    reader.read_line(&mut tag).await?;
+    read_control_line(reader, &mut tag, COMMAND_BYTES, deadline).await?;
+    anyhow::ensure!(tag.trim_end_matches(['\r', '\n']).bytes().all(|b| b.is_ascii_uppercase() || b == b'_'), "invalid control command");
     let wanted = match tag.trim_end() {
         "SEND" | "UPDATE_PEER" | "OFFER_FILE" | "ACCEPT_FILE" => 2,
         "DEVICE_RELAY" | "DEVICE_ANSWER" | "DEVICE_CONTROL" | "DEVICE_ADDRESS" => 2,
@@ -124,11 +152,24 @@ async fn handle_control_connection(stream: ipc::ServerStream, node: NodeHandle) 
         "PING" | "LIST_POSTS" | "ADD_PEER" | "SET_PEER_COVER" | "UNLOCK" => 1,
         _ => 0,
     };
-    for _ in 0..wanted {
-        let mut line = String::new();
-        reader.read_line(&mut line).await?;
-        lines.push(line.trim_end().to_string());
+    for index in 0..wanted {
+        let max = if tag.trim_end() == "SET_PROFILE" && index == 1 { AVATAR_FIELD_BYTES } else { FIELD_BYTES };
+        let mut line = zeroize::Zeroizing::new(String::new());
+        read_control_line(reader, &mut line, max, deadline).await?;
+        // Never retain an unlock passphrase in the running node's command fields.
+        if tag.trim_end() != "UNLOCK" {
+            lines.push(line.trim_end().to_string());
+        }
     }
+    Ok((tag, lines))
+}
+
+async fn handle_control_connection(stream: ipc::ServerStream, node: NodeHandle) -> Result<()> {
+    let mut reader = BufReader::new(stream);
+    let (tag, lines) = match read_control_request(&mut reader, Instant::now() + REQUEST_TIME).await {
+        Ok(request) => request,
+        Err(_) => return answer_control(&mut reader.into_inner(), "ERROR invalid or incomplete request\n").await,
+    };
     let response = match (tag.trim_end(), lines.as_slice()) {
         ("SEND", [name, text]) => match node.send_message(name, &swarm_core::text::from_field(text)).await {
             Ok(Delivery::Delivered) => "OK delivered\n".to_string(),
@@ -299,9 +340,7 @@ async fn handle_control_connection(stream: ipc::ServerStream, node: NodeHandle) 
         (other, _) => format!("ERROR unknown request '{other}'\n"),
     };
     let mut stream = reader.into_inner();
-    stream.write_all(response.as_bytes()).await?;
-    ipc::finish(&mut stream).await;
-    Ok(())
+    answer_control(&mut stream, &response).await
 }
 
 /// Waits, locked, for `swarm unlock` (`UNLOCK\n<passphrase>\n` on the
@@ -317,12 +356,12 @@ pub async fn wait_for_unlock(identity_path: PathBuf) -> Result<swarm_core::ident
         let Ok(stream) = listener.accept().await else { continue };
         let mut reader = BufReader::new(stream);
         let (mut tag, mut pass) = (String::new(), zeroize::Zeroizing::new(String::new()));
-        const SAY_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
-        if !matches!(tokio::time::timeout(SAY_WITHIN, reader.read_line(&mut tag)).await, Ok(Ok(_))) {
+        let deadline = Instant::now() + REQUEST_TIME;
+        if read_control_line(&mut reader, &mut tag, COMMAND_BYTES, deadline).await.is_err() {
             continue;
         }
         let mut unlocked = None;
-        let answer = if tag.trim_end() == "UNLOCK" && matches!(tokio::time::timeout(SAY_WITHIN, reader.read_line(&mut pass)).await, Ok(Ok(_))) {
+        let answer = if tag.trim_end() == "UNLOCK" && read_control_line(&mut reader, &mut pass, FIELD_BYTES, deadline).await.is_ok() {
             let path = identity_path.clone();
             let pass = zeroize::Zeroizing::new(pass.trim_end_matches(['\r', '\n']).to_string());
             match tokio::task::spawn_blocking(move || crate::launch::unlock(&path, &pass)).await {
@@ -338,8 +377,7 @@ pub async fn wait_for_unlock(identity_path: PathBuf) -> Result<swarm_core::ident
             "ERROR Swarm is locked here: run `swarm unlock` first\n".to_string()
         };
         let mut stream = reader.into_inner();
-        let _ = stream.write_all(answer.as_bytes()).await;
-        ipc::finish(&mut stream).await;
+        let _ = answer_control(&mut stream, &answer).await;
         if let Some(identity) = unlocked {
             return Ok(identity);
         }
@@ -432,8 +470,6 @@ pub fn notify(request: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-
     /// A node of its own, its control socket served from its folder.
     async fn serving(label: &str) -> (NodeHandle, PathBuf) {
         let dir = std::env::temp_dir().join(format!("swc-{label}-{}", std::process::id()));
@@ -456,6 +492,39 @@ mod tests {
         let mut stream = ipc::connect(dir).await.unwrap();
         stream.write_all(request.as_bytes()).await.unwrap();
         ipc::read_answer(stream).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn control_lines_require_newlines_and_respect_limits() {
+        for input in [&b"DEVICES"[..], &b"SEND\nname\n"[..], &b"DEVICES\0\n"[..], &b"SEND\nname\n\xff\n"[..]] {
+            let mut reader = BufReader::new(input);
+            assert!(read_control_request(&mut reader, Instant::now() + REQUEST_TIME).await.is_err());
+        }
+        let mut large = vec![b'A'; COMMAND_BYTES + 1];
+        large.push(b'\n');
+        let mut reader = BufReader::new(large.as_slice());
+        assert!(read_control_request(&mut reader, Instant::now() + REQUEST_TIME).await.is_err());
+
+        let mut reader = BufReader::new(&b"GROUP_NEW\n\n"[..]);
+        let (tag, fields) = read_control_request(&mut reader, Instant::now() + REQUEST_TIME).await.unwrap();
+        assert_eq!(tag.trim_end(), "GROUP_NEW");
+        assert_eq!(fields, vec![String::new()]);
+    }
+
+    #[tokio::test]
+    async fn profile_fields_can_carry_a_full_sized_avatar() {
+        let request = format!("SET_PROFILE\nstatus\n{}\n", "A".repeat(AVATAR_FIELD_BYTES - 2));
+        let mut reader = BufReader::new(request.as_bytes());
+        let (_, fields) = read_control_request(&mut reader, Instant::now() + REQUEST_TIME).await.unwrap();
+        assert_eq!(fields[1].len(), AVATAR_FIELD_BYTES - 2);
+    }
+
+    #[tokio::test]
+    async fn unfinished_request_has_a_deadline() {
+        let (mut client, server) = tokio::io::duplex(64);
+        client.write_all(b"SEND\n").await.unwrap();
+        let mut reader = BufReader::new(server);
+        assert!(read_control_request(&mut reader, Instant::now() + Duration::from_millis(30)).await.is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]
