@@ -1,0 +1,67 @@
+name: Security checks
+
+on:
+  push:
+    branches: [main, security-hardening]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '19 4 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dependencies:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: RustSec
+        working-directory: ${{ runner.temp }}
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable install cargo-audit --locked --version '=0.22.2'
+          cargo audit --file "$GITHUB_WORKSPACE/Cargo.lock"
+          cargo audit --file "$GITHUB_WORKSPACE/fuzz/Cargo.lock"
+
+  secrets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan history
+        run: |
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            --user "$(id -u):$(id -g)" -v "$GITHUB_WORKSPACE:/repo:ro" \
+            ghcr.io/gitleaks/gitleaks@sha256:e4037a313035c932d6b14b934edc5da9bbf6212b52da0b94870e1448ed4b8e2b \
+            git --redact --no-banner --log-opts="--all" /repo
+
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config cmake nasm clang \
+            libasound2-dev libopus-dev libfontconfig-dev libxkbcommon-dev libudev-dev \
+            libinput-dev libgbm-dev libdrm-dev libseat-dev libwayland-dev libpulse-dev \
+            libx11-dev libxcb1-dev libegl1-mesa-dev libgl1-mesa-dev xvfb xauth
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup override set stable
+      - name: Tests and lint
+        run: xvfb-run -a bash tools/check.sh
