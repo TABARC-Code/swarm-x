@@ -20,6 +20,10 @@ jobs:
   dependencies:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        lockfile: [Cargo.lock, fuzz/Cargo.lock]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -29,8 +33,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           cargo +stable install cargo-audit --locked --version '=0.22.2'
-          cargo audit --file "$GITHUB_WORKSPACE/Cargo.lock"
-          cargo audit --file "$GITHUB_WORKSPACE/fuzz/Cargo.lock"
+          cargo audit --file "$GITHUB_WORKSPACE/${{ matrix.lockfile }}"
 
   secrets:
     runs-on: ubuntu-24.04
@@ -40,12 +43,17 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Build pinned scanner
+        working-directory: ${{ runner.temp }}
+        env:
+          GOPROXY: https://proxy.golang.org
+          GOSUMDB: sum.golang.org
+          GOTOOLCHAIN: local
+          GOBIN: ${{ runner.temp }}/security-bin
+        run: go install github.com/zricethezav/gitleaks/v8@v8.24.2
       - name: Scan history
         run: |
-          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
-            --user "$(id -u):$(id -g)" -v "$GITHUB_WORKSPACE:/repo:ro" \
-            ghcr.io/gitleaks/gitleaks@sha256:e4037a313035c932d6b14b934edc5da9bbf6212b52da0b94870e1448ed4b8e2b \
-            git --redact --no-banner --log-opts="--all" /repo
+          "$RUNNER_TEMP/security-bin/gitleaks" git --redact=100 --no-banner --log-opts="--all" .
 
   linux:
     runs-on: ubuntu-24.04
