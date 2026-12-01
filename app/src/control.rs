@@ -21,7 +21,7 @@ use tokio::time::{timeout, timeout_at, Instant};
 const MAX_CONTROL_CLIENTS: usize = 32;
 const COMMAND_BYTES: usize = 128;
 const FIELD_BYTES: usize = 64 * 1024;
-const AVATAR_FIELD_BYTES: usize = ((swarm_core::profile::MAX_AVATAR_BYTES + 2) / 3) * 4 + 2;
+const AVATAR_FIELD_BYTES: usize = swarm_core::profile::MAX_AVATAR_BYTES.div_ceil(3) * 4 + 2;
 const REQUEST_TIME: Duration = Duration::from_secs(10);
 const WRITE_TIME: Duration = Duration::from_secs(10);
 

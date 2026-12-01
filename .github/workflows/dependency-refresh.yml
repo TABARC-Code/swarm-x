@@ -1,0 +1,46 @@
+name: Dependency refresh
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [security-hardening]
+    paths:
+      - '.github/workflows/dependency-refresh.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Resolve compatible security updates
+        env:
+          CARGO_NET_RETRY: '3'
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          cargo +stable update -p snow --precise 0.9.7
+          cargo +stable update -p quinn-udp --precise 0.5.16
+          cargo +stable update -p rustls --precise 0.23.46
+          cargo +stable update -p rustls-webpki --precise 0.103.16
+          cargo +stable update -p pulldown-cmark --precise 0.13.6
+          cargo +stable update -p url --precise 2.5.9
+          cargo +stable update --manifest-path fuzz/Cargo.toml -p snow --precise 0.9.7
+          cargo +stable metadata --locked --no-deps --format-version 1 >/dev/null
+          cargo +stable metadata --manifest-path fuzz/Cargo.toml --locked --no-deps --format-version 1 >/dev/null
+          git diff --stat
+          mkdir -p "$RUNNER_TEMP/dependency-refresh/fuzz"
+          cp Cargo.lock "$RUNNER_TEMP/dependency-refresh/Cargo.lock"
+          cp fuzz/Cargo.lock "$RUNNER_TEMP/dependency-refresh/fuzz/Cargo.lock"
+          git diff -- Cargo.lock fuzz/Cargo.lock > "$RUNNER_TEMP/dependency-refresh/dependencies.patch"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: dependency-refresh
+          path: ${{ runner.temp }}/dependency-refresh/
+          retention-days: 7
+          if-no-files-found: error
