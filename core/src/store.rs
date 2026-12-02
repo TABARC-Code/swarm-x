@@ -373,12 +373,17 @@ pub fn write_atomic(path: &Path, contents: impl AsRef<str>) -> std::io::Result<(
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = dir.join(format!(".{file_name}.tmp{}-{n}", std::process::id()));
-    {
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(contents.as_ref())?;
-        file.sync_all()?;
+    let mut file = create_private_temp(&tmp)?;
+    let written = file.write_all(contents).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
     }
     let renamed = fs::rename(&tmp, path);
+    if renamed.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
     Opened::forget(path);
     #[cfg(unix)]
     if renamed.is_ok()
@@ -387,6 +392,19 @@ pub fn write_atomic(path: &Path, contents: impl AsRef<str>) -> std::io::Result<(
         let _ = folder.sync_all();
     }
     renamed
+}
+
+// Exclusive creation also refuses a pre-existing symlink. Never truncate
+// a file merely because its name matches a temporary name.
+fn create_private_temp(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
 }
 
 /// Appends one line to `path`, creating it (and its directory) if
@@ -657,6 +675,36 @@ mod tests {
         write_atomic(&path, "short\n").unwrap();
         assert_eq!(read(&path).unwrap(), "short\n");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn temporary_creation_never_truncates_an_existing_file() {
+        let dir = fresh("temp-existing");
+        fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("existing");
+        fs::write(&existing, b"keep").unwrap();
+        assert!(create_private_temp(&existing).is_err());
+        assert_eq!(fs::read(&existing).unwrap(), b"keep");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temporary_creation_refuses_symlinks_and_uses_private_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = fresh("temp-symlink");
+        fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("existing");
+        let link = dir.join("link");
+        fs::write(&existing, b"keep").unwrap();
+        symlink(&existing, &link).unwrap();
+        assert!(create_private_temp(&link).is_err());
+        assert_eq!(fs::read(&existing).unwrap(), b"keep");
+        let private = dir.join("private");
+        let file = create_private_temp(&private).unwrap();
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o077, 0);
+        drop(file);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn fresh(name: &str) -> PathBuf {

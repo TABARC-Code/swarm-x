@@ -15,6 +15,16 @@ use std::time::Duration;
 /// How many incoming connections may be part-way through their
 /// handshake at once.
 const MAX_HANDSHAKES_IN_PROGRESS: usize = 64;
+/// Bound the diagnostic cache even when a large number of distinct
+/// addresses send incompatible handshakes.
+const MAX_INCOMPATIBLE_NOTED: usize = 4096;
+
+fn note_incompatible(noted: &mut HashSet<IpAddr>, remote: IpAddr) -> bool {
+    if noted.contains(&remote) || noted.len() >= MAX_INCOMPATIBLE_NOTED {
+        return false;
+    }
+    noted.insert(remote)
+}
 /// How many connections from people not on our peers list are served
 /// at once, in all — and from any one /64 (one household or host).
 /// Peers' connections don't count against either.
@@ -48,7 +58,7 @@ pub(super) async fn accept_loop(ctx: Arc<Ctx>, endpoint: quinn::Endpoint) {
                 Ok(conn) => route_accepted(&ctx, conn, &strangers),
                 Err(err)
                     if err.reason.is::<protocol::IncompatibleVersion>()
-                        && !err.remote.is_some_and(|r| incompatible_noted.locked().insert(r.ip())) => {}
+                        && !err.remote.is_some_and(|r| note_incompatible(&mut incompatible_noted.locked(), r.ip())) => {}
                 Err(err) => match err.remote.and_then(|remote| peer_name_at_address(&ctx, remote)) {
                     Some(name) => log!(ctx, "accept failed: {name} ({}): {:#}", err.remote.expect("matched above"), err.reason),
                     None => log!(ctx, "accept failed: {err}"),
@@ -229,4 +239,21 @@ fn spawn_stranger_responder(ctx: Arc<Ctx>, mut conn: AuthenticatedConnection, re
             log!(ctx, "connection from {remote} ended: {e}");
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incompatible_version_cache_has_a_fixed_limit() {
+        let mut noted = HashSet::new();
+        for n in 0..MAX_INCOMPATIBLE_NOTED {
+            let ip = IpAddr::V6(std::net::Ipv6Addr::from(n as u128));
+            assert!(note_incompatible(&mut noted, ip));
+            assert!(!note_incompatible(&mut noted, ip));
+        }
+        assert!(!note_incompatible(&mut noted, IpAddr::V6(std::net::Ipv6Addr::from(MAX_INCOMPATIBLE_NOTED as u128))));
+        assert_eq!(noted.len(), MAX_INCOMPATIBLE_NOTED);
+    }
 }
