@@ -29,3 +29,8 @@ rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=-static",
              "-C", "link-arg=-Wl,--start-group", "-C", "link-arg=-l:libstdc++.a", "-C", "link-arg=-lmingw32",
              "-C", "link-arg=-lgcc", "-C", "link-arg=-lgcc_eh", "-C", "link-arg=-lmingwex", "-C", "link-arg=-lmsvcrt",
              "-C", "link-arg=-lkernel32", "-C", "link-arg=-l:libpthread.a", "-C", "link-arg=-Wl,--end-group"]
+
+# RUSTSEC-2026-0620: avoid the affected nightly AVX-512 backend in
+# curve25519-dalek 4.x, including when running the fuzzing workspace.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["--cfg", 'curve25519_dalek_backend="serial"']

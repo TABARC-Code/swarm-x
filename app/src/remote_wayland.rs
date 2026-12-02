@@ -629,8 +629,6 @@ mod tests {
         injector.text("aB£").unwrap();
         injector.key(keys::SHIFT, false).unwrap();
         injector.key(keys::UP, true).unwrap();
-        drop(injector);
-        let done = lab.wait_lines(from, 22);
         let expected = [
             "motion 44 960 270",
             "button 0x111 1",
@@ -655,7 +653,11 @@ mod tests {
             "keysym 0xff52 0",
             "Close",
         ];
-        assert_eq!(done, expected);
+        // Wait for the portal to receive the input before revoking control.
+        // Pending input is deliberately discarded when the injector stops.
+        assert_eq!(lab.wait_lines(from, expected.len() - 2), expected[..expected.len() - 2]);
+        drop(injector);
+        assert_eq!(lab.wait_lines(from, expected.len()), expected);
 
         let from = lab.lines(0).len();
         let mut injector = WaylandInjector::open_on(lab.place()).unwrap();
