@@ -2430,9 +2430,9 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "snow"
-version = "0.9.6"
+version = "0.9.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "850948bee068e713b8ab860fe1adc4d109676ab4c3b621fd8147f06b261f2f85"
+checksum = "5009f31bf053078fec5741f014e5ab0dfc17fb474a105a7bc3ff3a41b1481444"
 dependencies = [
  "aes-gcm",
  "blake2",
@@ -2551,7 +2551,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "swarm-app"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -2576,13 +2576,14 @@ dependencies = [
  "windows-sys 0.59.0",
  "x11rb",
  "zbus",
+ "zeroize",
  "zune-jpeg 0.4.21",
  "zxcvbn",
 ]
 
 [[package]]
 name = "swarm-core"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -2626,7 +2627,7 @@ dependencies = [
 
 [[package]]
 name = "swarm-media"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "libc",
