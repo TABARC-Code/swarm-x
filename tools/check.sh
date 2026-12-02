@@ -13,7 +13,7 @@ run_tests() {
         grep -E "^test result|FAILED|panicked|^error" "$log" | grep -v "^test result: ok. 0 passed" || true
     else
         status=1
-        tail -100 "$log"
+        cat "$log"
     fi
 }
 
@@ -23,7 +23,7 @@ run_tests release --release
 echo "== clippy"
 if ! cargo clippy --locked -q --workspace --all-targets -- -D warnings >"$log" 2>&1; then
     status=1
-    tail -100 "$log"
+    cat "$log"
 fi
 
 [ "$status" = 0 ] && echo "== all passed" || echo "== something failed"

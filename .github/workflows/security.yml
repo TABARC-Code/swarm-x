@@ -53,7 +53,13 @@ jobs:
         run: go install github.com/zricethezav/gitleaks/v8@v8.24.2
       - name: Scan history
         run: |
-          "$RUNNER_TEMP/security-bin/gitleaks" git --redact=100 --no-banner --log-opts="--all" .
+          report="$RUNNER_TEMP/gitleaks-redacted.json"
+          status=0
+          "$RUNNER_TEMP/security-bin/gitleaks" git --redact=100 --no-banner --log-opts="--all" --report-format json --report-path "$report" . || status=$?
+          if [ -s "$report" ]; then
+            jq '[.[] | {RuleID, File, StartLine, EndLine, Commit, Fingerprint}]' "$report"
+          fi
+          exit "$status"
 
   linux:
     runs-on: ubuntu-24.04
@@ -71,5 +77,8 @@ jobs:
             libx11-dev libxcb1-dev libegl1-mesa-dev libgl1-mesa-dev xvfb xauth
           rustup toolchain install stable --profile minimal --component clippy
           rustup override set stable
+      - name: Application library tests
+        run: xvfb-run -a cargo test --locked -p swarm-app --lib
       - name: Tests and lint
+        if: always() && !cancelled()
         run: xvfb-run -a bash tools/check.sh
