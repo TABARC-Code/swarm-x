@@ -16,7 +16,7 @@ use std::time::Duration;
 use swarm_core::node::{Delivery, NodeHandle, PostsResult};
 use swarm_core::peers::{self, Peer};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::time::{timeout, timeout_at, Instant};
+use tokio::time::{timeout_at, Instant};
 
 const MAX_CONTROL_CLIENTS: usize = 32;
 const COMMAND_BYTES: usize = 128;
@@ -34,9 +34,10 @@ async fn read_control_line<R: AsyncBufRead + Unpin>(reader: &mut R, line: &mut S
     Ok(())
 }
 
-async fn answer_control(stream: &mut ipc::ServerStream, response: &str) -> Result<()> {
-    timeout(WRITE_TIME, stream.write_all(response.as_bytes())).await??;
-    ipc::finish(stream).await;
+async fn answer_control(mut stream: ipc::ServerStream, response: &str) -> Result<()> {
+    let deadline = Instant::now() + WRITE_TIME;
+    timeout_at(deadline, stream.write_all(response.as_bytes())).await??;
+    ipc::finish(stream, deadline).await?;
     Ok(())
 }
 
@@ -139,7 +140,8 @@ async fn read_control_request<R: AsyncBufRead + Unpin>(reader: &mut R, deadline:
     let mut lines = Vec::new();
     let mut tag = String::new();
     read_control_line(reader, &mut tag, COMMAND_BYTES, deadline).await?;
-    anyhow::ensure!(tag.trim_end_matches(['\r', '\n']).bytes().all(|b| b.is_ascii_uppercase() || b == b'_'), "invalid control command");
+    let command = tag.trim_end_matches(['\r', '\n']);
+    anyhow::ensure!(!command.is_empty() && command.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'), "invalid control command");
     let wanted = match tag.trim_end() {
         "SEND" | "UPDATE_PEER" | "OFFER_FILE" | "ACCEPT_FILE" => 2,
         "DEVICE_RELAY" | "DEVICE_ANSWER" | "DEVICE_CONTROL" | "DEVICE_ADDRESS" => 2,
@@ -168,7 +170,7 @@ async fn handle_control_connection(stream: ipc::ServerStream, node: NodeHandle) 
     let mut reader = BufReader::new(stream);
     let (tag, lines) = match read_control_request(&mut reader, Instant::now() + REQUEST_TIME).await {
         Ok(request) => request,
-        Err(_) => return answer_control(&mut reader.into_inner(), "ERROR invalid or incomplete request\n").await,
+        Err(_) => return answer_control(reader.into_inner(), "ERROR invalid or incomplete request\n").await,
     };
     let response = match (tag.trim_end(), lines.as_slice()) {
         ("SEND", [name, text]) => match node.send_message(name, &swarm_core::text::from_field(text)).await {
@@ -339,8 +341,7 @@ async fn handle_control_connection(stream: ipc::ServerStream, node: NodeHandle) 
         ("UNLOCK", _) => "ERROR it's already unlocked\n".to_string(),
         (other, _) => format!("ERROR unknown request '{other}'\n"),
     };
-    let mut stream = reader.into_inner();
-    answer_control(&mut stream, &response).await
+    answer_control(reader.into_inner(), &response).await
 }
 
 /// Waits, locked, for `swarm unlock` (`UNLOCK\n<passphrase>\n` on the
@@ -363,7 +364,8 @@ pub async fn wait_for_unlock(identity_path: PathBuf) -> Result<swarm_core::ident
         let mut unlocked = None;
         let answer = if tag.trim_end() == "UNLOCK" && read_control_line(&mut reader, &mut pass, FIELD_BYTES, deadline).await.is_ok() {
             let path = identity_path.clone();
-            let pass = zeroize::Zeroizing::new(pass.trim_end_matches(['\r', '\n']).to_string());
+            let len = pass.trim_end_matches(['\r', '\n']).len();
+            pass.truncate(len);
             match tokio::task::spawn_blocking(move || crate::launch::unlock(&path, &pass)).await {
                 Ok(Ok(identity)) => {
                     unlocked = Some(identity);
@@ -376,8 +378,7 @@ pub async fn wait_for_unlock(identity_path: PathBuf) -> Result<swarm_core::ident
         } else {
             "ERROR Swarm is locked here: run `swarm unlock` first\n".to_string()
         };
-        let mut stream = reader.into_inner();
-        let _ = answer_control(&mut stream, &answer).await;
+        let _ = answer_control(reader.into_inner(), &answer).await;
         if let Some(identity) = unlocked {
             return Ok(identity);
         }
@@ -517,6 +518,21 @@ mod tests {
         let mut reader = BufReader::new(request.as_bytes());
         let (_, fields) = read_control_request(&mut reader, Instant::now() + REQUEST_TIME).await.unwrap();
         assert_eq!(fields[1].len(), AVATAR_FIELD_BYTES - 2);
+    }
+
+    #[tokio::test]
+    async fn field_limit_includes_line_ending_and_unlock_is_not_retained() {
+        for (length, ending, valid) in [(FIELD_BYTES - 1, "\n", true), (FIELD_BYTES - 2, "\r\n", true), (FIELD_BYTES, "\n", false)] {
+            let request = format!("SEND\nname\n{}{}", "x".repeat(length), ending);
+            let mut reader = BufReader::new(request.as_bytes());
+            let result = read_control_request(&mut reader, Instant::now() + REQUEST_TIME).await;
+            assert_eq!(result.is_ok(), valid);
+        }
+        let mut reader = BufReader::new(&b"UNLOCK\nexample\n"[..]);
+        let (_, fields) = read_control_request(&mut reader, Instant::now() + REQUEST_TIME).await.unwrap();
+        assert!(fields.is_empty());
+        let mut reader = BufReader::new(&b"\n"[..]);
+        assert!(read_control_request(&mut reader, Instant::now() + REQUEST_TIME).await.is_err());
     }
 
     #[tokio::test]

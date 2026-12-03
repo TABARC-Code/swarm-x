@@ -26,12 +26,37 @@ mod imp {
 
     pub struct Listener(UnixListener);
 
-    pub fn bind(dir: &Path) -> io::Result<Listener> {
-        std::fs::create_dir_all(dir)?;
+    fn owned_dir(dir: &Path) -> io::Result<std::fs::Metadata> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::symlink_metadata(dir)?;
+        // A symlink is not a directory here; never chmod its target.
+        if !metadata.is_dir() || metadata.uid() != unsafe { libc::geteuid() } {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "control directory is not owned by this user"));
+        }
+        Ok(metadata)
+    }
+
+    fn private_dir(dir: &Path) -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        if owned_dir(dir)?.permissions().mode() & 0o077 != 0 {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "control directory is not private"));
+        }
+        Ok(())
+    }
+
+    pub fn bind(dir: &Path) -> io::Result<Listener> {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        std::fs::create_dir_all(dir)?;
+        owned_dir(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        private_dir(dir)?;
         let path = dir.join("control.sock");
-        let _ = std::fs::remove_file(&path);
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_socket() => std::fs::remove_file(&path)?,
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, "control socket path is not a socket")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
         UnixListener::bind(&path).map(Listener)
     }
 
@@ -42,11 +67,13 @@ mod imp {
     }
 
     pub async fn connect(dir: &Path) -> io::Result<ClientStream> {
+        private_dir(dir)?;
         UnixStream::connect(dir.join("control.sock")).await
     }
 
     /// A blocking connection, for the commands that don't run tokio.
     pub fn connect_blocking(dir: &Path) -> io::Result<std::os::unix::net::UnixStream> {
+        private_dir(dir)?;
         std::os::unix::net::UnixStream::connect(dir.join("control.sock"))
     }
 
@@ -56,7 +83,9 @@ mod imp {
 
     /// After the answer's written: nothing more to do on Unix — closing
     /// the socket delivers what's been written, then end-of-file.
-    pub async fn finish(_stream: &mut ServerStream) {}
+    pub async fn finish(_stream: ServerStream, _deadline: tokio::time::Instant) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(windows)]
@@ -231,10 +260,30 @@ mod imp {
     /// After the answer's written: waits until the other end has read it
     /// all (`FlushFileBuffers` does exactly that on a pipe) — closing the
     /// server end any sooner could throw unread data away.
-    pub async fn finish(stream: &mut ServerStream) {
+    pub async fn finish(stream: ServerStream, deadline: tokio::time::Instant) -> io::Result<()> {
         use std::os::windows::io::AsRawHandle;
-        let handle = stream.as_raw_handle() as usize;
-        let _ = tokio::task::spawn_blocking(move || unsafe { windows_sys::Win32::Storage::FileSystem::FlushFileBuffers(handle as _) }).await;
+        use std::sync::Arc;
+
+        // Disconnect on timeout or cancellation to release a client that
+        // will not read. Keep the handle alive until the flush worker exits.
+        struct Disconnect(Arc<ServerStream>);
+        impl Drop for Disconnect {
+            fn drop(&mut self) {
+                let _ = self.0.disconnect();
+            }
+        }
+
+        let stream = Disconnect(Arc::new(stream));
+        let flushing = Arc::clone(&stream.0);
+        let worker = tokio::task::spawn_blocking(move || {
+            let ok = unsafe { windows_sys::Win32::Storage::FileSystem::FlushFileBuffers(flushing.as_raw_handle() as _) };
+            if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+        });
+        match tokio::time::timeout_at(deadline, worker).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(e)) => Err(io::Error::other(e)),
+            Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "control response was not read")),
+        }
     }
 }
 
@@ -257,4 +306,59 @@ pub async fn read_answer<R: tokio::io::AsyncRead + Unpin>(stream: R) -> Option<S
         }
     }
     Some(answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refuses_unsafe_control_paths() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = std::env::temp_dir().join(format!("swarm-ipc-paths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("real");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(connect(&dir).await.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        let alias = root.join("alias");
+        symlink(&dir, &alias).unwrap();
+        assert!(bind(&alias).is_err());
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o755);
+        let socket = dir.join("control.sock");
+        std::fs::write(&socket, b"keep").unwrap();
+        assert!(bind(&dir).is_err());
+        assert_eq!(std::fs::read(&socket).unwrap(), b"keep");
+        std::fs::remove_file(&socket).unwrap();
+        let listener = bind(&dir).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        drop(listener);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn unread_response_does_not_hold_the_listener() {
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt;
+        use tokio::time::{Instant, timeout};
+        let dir = std::env::temp_dir().join(format!("swarm-ipc-unread-{}", std::process::id()));
+        let mut listener = bind(&dir).unwrap();
+        let client = connect(&dir).await.unwrap();
+        let mut server = listener.accept().await.unwrap();
+        server.write_all(b"OK\n").await.unwrap();
+        let result = timeout(Duration::from_secs(3), finish(server, Instant::now() + Duration::from_millis(100))).await;
+        drop(client);
+        assert_eq!(result.unwrap().unwrap_err().kind(), io::ErrorKind::TimedOut);
+
+        let client = connect(&dir).await.unwrap();
+        let mut server = listener.accept().await.unwrap();
+        server.write_all(b"OK\n").await.unwrap();
+        let (answer, finished) = tokio::join!(read_answer(client), finish(server, Instant::now() + Duration::from_secs(3)));
+        assert_eq!(answer.as_deref(), Some("OK\n"));
+        finished.unwrap();
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

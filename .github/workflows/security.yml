@@ -2,7 +2,7 @@ name: Security checks
 
 on:
   push:
-    branches: [main, security-hardening]
+    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -25,7 +25,7 @@ jobs:
       matrix:
         lockfile: [Cargo.lock, fuzz/Cargo.lock]
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - name: RustSec
@@ -33,13 +33,13 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           cargo +stable install cargo-audit --locked --version '=0.22.2'
-          cargo audit --file "$GITHUB_WORKSPACE/${{ matrix.lockfile }}"
+          cargo +stable audit --file "$GITHUB_WORKSPACE/${{ matrix.lockfile }}"
 
   secrets:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -65,7 +65,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - name: Build prerequisites
@@ -82,3 +82,38 @@ jobs:
       - name: Tests and lint
         if: always() && !cancelled()
         run: xvfb-run -a bash tools/check.sh
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal
+      - name: Control and named-pipe tests
+        run: |
+          cargo +stable test --locked -p swarm-app --lib control::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable test --locked -p swarm-app --lib ipc::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable test --locked -p swarm-core --lib store::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  fuzz-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config cmake nasm clang libasound2-dev libopus-dev libfontconfig-dev libxkbcommon-dev libudev-dev libinput-dev libgbm-dev libdrm-dev libseat-dev libwayland-dev libpulse-dev libx11-dev libxcb1-dev libegl1-mesa-dev libgl1-mesa-dev
+          rustup toolchain install nightly --profile minimal
+      - name: Check fuzz targets with the serial backend
+        env:
+          RUSTFLAGS: '--cfg fuzzing --cfg curve25519_dalek_backend="serial"'
+        run: cargo +nightly check --locked --manifest-path fuzz/Cargo.toml --bins

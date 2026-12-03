@@ -12,8 +12,10 @@ stable):
     rustup toolchain install nightly --profile minimal
     cargo install cargo-fuzz
 
-From the top of the repository:
+From the top of the repository, explicitly pass the serial backend flag
+because cargo-fuzz supplies its own compiler flags (RUSTSEC-2026-0620):
 
+    export RUSTFLAGS='--cfg curve25519_dalek_backend="serial"'
     cargo +nightly fuzz run <target>                       # until stopped
     cargo +nightly fuzz run <target> -- -max_total_time=600
     cargo +nightly fuzz run <target> fuzz/artifacts/<target>/crash-...   # one input again

@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - name: Resolve compatible security updates
@@ -31,16 +31,32 @@ jobs:
           cargo +stable update -p pulldown-cmark --precise 0.13.6
           cargo +stable update -p url --precise 2.5.9
           cargo +stable update --manifest-path fuzz/Cargo.toml -p snow --precise 0.9.7
-          cargo +stable metadata --locked --no-deps --format-version 1 >/dev/null
-          cargo +stable metadata --manifest-path fuzz/Cargo.toml --locked --no-deps --format-version 1 >/dev/null
+          cargo +stable metadata --locked --format-version 1 >/dev/null
+          cargo +stable metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
+          git diff --check
           git diff --stat
           mkdir -p "$RUNNER_TEMP/dependency-refresh/fuzz"
           cp Cargo.lock "$RUNNER_TEMP/dependency-refresh/Cargo.lock"
           cp fuzz/Cargo.lock "$RUNNER_TEMP/dependency-refresh/fuzz/Cargo.lock"
           git diff -- Cargo.lock fuzz/Cargo.lock > "$RUNNER_TEMP/dependency-refresh/dependencies.patch"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+          if [ -s "$RUNNER_TEMP/dependency-refresh/dependencies.patch" ]; then
+            git apply --check --reverse "$RUNNER_TEMP/dependency-refresh/dependencies.patch"
+          fi
+          git rev-parse HEAD > "$RUNNER_TEMP/dependency-refresh/base-commit.txt"
+          (cd "$RUNNER_TEMP/dependency-refresh" && sha256sum Cargo.lock fuzz/Cargo.lock dependencies.patch base-commit.txt > SHA256SUMS)
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: dependency-refresh
           path: ${{ runner.temp }}/dependency-refresh/
           retention-days: 7
           if-no-files-found: error
+
+      - name: Audit refreshed lockfiles
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -uo pipefail
+          cargo +stable install cargo-audit --locked --version '=0.22.2' || exit 1
+          status=0
+          cargo +stable audit --file "$GITHUB_WORKSPACE/Cargo.lock" || status=1
+          cargo +stable audit --file "$GITHUB_WORKSPACE/fuzz/Cargo.lock" || status=1
+          exit "$status"
