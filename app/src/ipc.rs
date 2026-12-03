@@ -24,7 +24,12 @@ mod imp {
     pub type ServerStream = UnixStream;
     pub type ClientStream = UnixStream;
 
-    pub struct Listener(UnixListener);
+    pub struct Listener {
+        socket: UnixListener,
+        // Held until the socket is dropped. A second process cannot
+        // replace this listener, even if both start at the same time.
+        _lock: std::fs::File,
+    }
 
     fn owned_dir(dir: &Path) -> io::Result<std::fs::Metadata> {
         use std::os::unix::fs::MetadataExt;
@@ -44,25 +49,59 @@ mod imp {
         Ok(())
     }
 
+    fn lock_listener(dir: &Path) -> io::Result<std::fs::File> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let file = std::fs::OpenOptions::new()
+            .read(true).write(true).create(true).truncate(false)
+            .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(dir.join("control.lock"))?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() } {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "unsafe control lock"));
+        }
+        // Do not unlink this file: other processes may be waiting on
+        // its inode. The kernel releases the lock when the file closes.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        Ok(file)
+    }
+
     pub fn bind(dir: &Path) -> io::Result<Listener> {
-        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-        std::fs::create_dir_all(dir)?;
+        use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
         owned_dir(dir)?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         private_dir(dir)?;
+        let lock = lock_listener(dir)?;
         let path = dir.join("control.sock");
         match std::fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_socket() => std::fs::remove_file(&path)?,
+            Ok(metadata) if metadata.file_type().is_socket() => {
+                if metadata.uid() != unsafe { libc::geteuid() } {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "control socket belongs to another user"));
+                }
+                // Older releases do not take the lock. Probe their
+                // socket without blocking before removing a stale one.
+                let probe = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+                probe.set_nonblocking(true)?;
+                match probe.connect(&socket2::SockAddr::unix(&path)?) {
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => std::fs::remove_file(&path)?,
+                    _ => return Err(io::Error::new(io::ErrorKind::AddrInUse, "control socket is active or cannot be safely replaced")),
+                }
+            }
             Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, "control socket path is not a socket")),
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             Err(e) => return Err(e),
         }
-        UnixListener::bind(&path).map(Listener)
+        let socket = UnixListener::bind(&path)?;
+        Ok(Listener { socket, _lock: lock })
     }
 
     impl Listener {
         pub async fn accept(&mut self) -> io::Result<ServerStream> {
-            self.0.accept().await.map(|(stream, _)| stream)
+            self.socket.accept().await.map(|(stream, _)| stream)
         }
     }
 
@@ -335,6 +374,43 @@ mod tests {
         assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
         drop(listener);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_second_listener_cannot_replace_an_active_socket() {
+        let dir = std::env::temp_dir().join(format!("swarm-ipc-single-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut listener = bind(&dir).unwrap();
+        assert!(bind(&dir).is_err());
+        let client = connect(&dir).await.unwrap();
+        let server = listener.accept().await.unwrap();
+        drop(server);
+        drop(client);
+        drop(listener);
+        // The stale socket and lock file left by a stopped process
+        // must not prevent the next listener from starting.
+        let next = bind(&dir).unwrap();
+        drop(next);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_legacy_listener_is_not_unlinked() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("swarm-ipc-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("control.sock");
+        let old = tokio::net::UnixListener::bind(&path).unwrap();
+        assert!(bind(&dir).is_err());
+        assert!(connect(&dir).await.is_ok());
+        drop(old);
+        let next = bind(&dir).unwrap();
+        drop(next);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(windows)]

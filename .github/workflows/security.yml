@@ -13,7 +13,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: security-${{ github.workflow }}-${{ github.ref }}
+  # Retain results for each revision rather than cancelling an unfinished
+  # build whenever the next correction is pushed.
+  group: security-${{ github.workflow }}-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: true
 
 jobs:
