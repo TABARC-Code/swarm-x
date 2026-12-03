@@ -117,3 +117,12 @@ jobs:
         env:
           RUSTFLAGS: '--cfg fuzzing --cfg curve25519_dalek_backend="serial"'
         run: cargo +nightly check --locked --manifest-path fuzz/Cargo.toml --bins
+
+      - name: Fuzz smoke test
+        env:
+          RUSTFLAGS: '--cfg curve25519_dalek_backend="serial"'
+        run: |
+          set -euo pipefail
+          cargo +stable install cargo-fuzz --locked --version '=0.13.2'
+          cargo +nightly fuzz run frame -- -runs=1000 -max_total_time=60
+          git diff --exit-code -- Cargo.lock fuzz/Cargo.lock
