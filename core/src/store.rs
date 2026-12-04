@@ -366,7 +366,13 @@ pub fn lock() -> MutexGuard<'static, ()> {
 pub fn write_atomic(path: &Path, contents: impl AsRef<str>) -> std::io::Result<()> {
     let sealed = seal_text(path, contents.as_ref())?;
     name_folder(path)?;
-    let contents = sealed.as_bytes();
+    replace_file(path, sealed.as_bytes())
+}
+
+/// `write_atomic` without the vault, for what's sealed some other way
+/// (the identity file): written whole to a new file of its own beside
+/// `path`, private to this user, then renamed over it.
+pub fn replace_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
     let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();

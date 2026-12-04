@@ -55,6 +55,10 @@ const FILE_HEADER: &str = "swarm identity 2";
 /// passphrase costs the same.
 const ARGON2_MIB: u32 = 64;
 const ARGON2_PASSES: u32 = 3;
+/// The most a file may ask for. Its settings are read before anything
+/// proves it's ours, so they can't be allowed to name any cost at all.
+const MOST_ARGON2_MIB: u32 = 1024;
+const MOST_ARGON2_PASSES: u32 = 16;
 
 /// Why the identity file didn't open.
 #[derive(Debug, PartialEq, Eq)]
@@ -225,7 +229,7 @@ impl Identity {
         let fields: Vec<&str> = settings.split(' ').collect();
         let [kind, mib, passes, salt] = fields[..] else { return Err(bad) };
         let (Ok(mib), Ok(passes), Ok(salt)) = (mib.parse::<u32>(), passes.parse::<u32>(), STANDARD.decode(salt)) else { return Err(bad) };
-        if kind != "argon2id" || mib < ARGON2_MIB || passes < ARGON2_PASSES || mib > 4096 || passes > 64 || salt.len() < 16 {
+        if kind != "argon2id" || mib < ARGON2_MIB || passes < ARGON2_PASSES || mib > MOST_ARGON2_MIB || passes > MOST_ARGON2_PASSES || salt.len() < 16 {
             return Err(bad);
         }
         let bytes = lines.next().and_then(|l| STANDARD.decode(l).ok()).filter(|b| b.len() > 24).ok_or(UnlockError::NotAnIdentityFile)?;
@@ -398,6 +402,16 @@ pub fn verify_device_proof(device: &[u8; 32], handshake: &[u8; 32], proof: &[u8;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_file_asking_for_unreasonable_work_is_refused_before_doing_any() {
+        let sealed = Identity::generate().sealed("correct horse battery staple");
+        for (from, to) in [("argon2id 64 3 ", "argon2id 64 17 "), ("argon2id 64 3 ", "argon2id 1025 3 ")] {
+            let greedy = sealed.replacen(from, to, 1);
+            assert_ne!(greedy, sealed);
+            assert!(matches!(Identity::unsealed(&greedy, "correct horse battery staple"), Err(UnlockError::NotAnIdentityFile)), "{to}");
+        }
+    }
+
     use super::*;
 
     /// A device is one of a user's only by that user's signature, and

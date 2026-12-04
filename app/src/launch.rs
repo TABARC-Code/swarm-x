@@ -43,13 +43,28 @@ impl std::fmt::Display for UnlockFailed {
 /// folder beside it (its vault: see `swarm_core::store`). Slow on
 /// purpose (Argon2id): run it off any thread that draws.
 pub fn unlock(path: &Path, passphrase: &str) -> Result<Identity, UnlockFailed> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display())).map_err(UnlockFailed::Other)?;
+    let text = read_small(path).with_context(|| format!("reading {}", path.display())).map_err(UnlockFailed::Other)?;
     let identity = Identity::unsealed(&text, passphrase).map_err(|e| match e {
         swarm_core::identity::UnlockError::WrongPassphrase => UnlockFailed::WrongPassphrase,
         other => UnlockFailed::Other(anyhow::anyhow!("{}: {other}", path.display())),
     })?;
     open_data(path, &identity);
     Ok(identity)
+}
+
+/// The most an identity file, or its `.pub`, is read: they're a couple
+/// of hundred bytes.
+const MOST_IDENTITY_BYTES: u64 = 4096;
+
+/// An identity file's text, refused if it's far too big to be one.
+fn read_small(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(path)?.take(MOST_IDENTITY_BYTES + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MOST_IDENTITY_BYTES {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "too big to be an identity file"));
+    }
+    Ok(text)
 }
 
 /// Opens the data folder `identity_path` is in, with `identity`'s keys.
@@ -114,23 +129,14 @@ pub fn save_joined_identity(path: &Path, joined: swarm_core::node::joining::Join
 /// Seals `identity` at `path` under a new passphrase, in place of what's
 /// there (written whole beside it, then renamed over it).
 pub fn change_passphrase(path: &Path, identity: &Identity, passphrase: &str) -> Result<()> {
-    use std::io::Write;
-    let tmp = PathBuf::from(format!("{}.new", path.display()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
-    file.write_all(identity.sealed(passphrase).as_bytes()).with_context(|| format!("writing {}", tmp.display()))?;
-    file.sync_all().with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
+    swarm_core::store::replace_file(path, identity.sealed(passphrase).as_bytes()).with_context(|| format!("replacing {}", path.display()))
 }
 
 /// Whether `passphrase` opens the identity at `path`: for unlocking a
 /// TUI or window locked after being left alone, while it runs on. Slow
 /// on purpose, as `unlock` is.
 pub fn is_passphrase(path: &Path, passphrase: &str) -> bool {
-    std::fs::read_to_string(path).is_ok_and(|text| Identity::unsealed(&text, passphrase).is_ok())
+    read_small(path).is_ok_and(|text| Identity::unsealed(&text, passphrase).is_ok())
 }
 
 /// A forgotten passphrase: the identity at `path` brought back from its
@@ -139,7 +145,7 @@ pub fn is_passphrase(path: &Path, passphrase: &str) -> bool {
 pub fn reset_passphrase(path: &Path, words: &str, passphrase: &str) -> Result<Identity> {
     let identity = Identity::from_words(words)?;
     let pub_path = PathBuf::from(format!("{}.pub", path.display()));
-    if let Ok(on_file) = std::fs::read_to_string(&pub_path) {
+    if let Ok(on_file) = read_small(&pub_path) {
         anyhow::ensure!(on_file.trim() == identity.public_key_base64(), "those are the words of a different identity from the one here");
     }
     change_passphrase(path, &identity, passphrase)?;
@@ -217,6 +223,36 @@ pub async fn start(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn changing_the_passphrase_writes_through_nothing_left_in_the_way() {
+        let dir = std::env::temp_dir().join(format!("swarm-pass-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("identity");
+        let other = dir.join("other");
+        std::fs::write(&other, "keep").unwrap();
+        std::os::unix::fs::symlink(&other, dir.join("identity.new")).unwrap();
+        let identity = Identity::generate();
+        change_passphrase(&path, &identity, "correct horse battery staple").unwrap();
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep");
+        assert!(!std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+        assert!(is_passphrase(&path, "correct horse battery staple"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_oversized_identity_file_is_not_read_in() {
+        let dir = std::env::temp_dir().join(format!("swarm-big-identity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("identity");
+        let sealed = Identity::generate().sealed("correct horse battery staple");
+        std::fs::write(&path, format!("{sealed}{}", " ".repeat(5000))).unwrap();
+        assert!(!is_passphrase(&path, "correct horse battery staple"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     use super::*;
 
     #[test]
