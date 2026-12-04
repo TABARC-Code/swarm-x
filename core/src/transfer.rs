@@ -361,14 +361,12 @@ pub fn sanitise_name(offered: &str) -> String {
     // Dots and spaces together: " .bashrc" is still a hidden file once
     // trimmed.
     name = name.trim_start_matches(|c: char| c == '.' || c.is_whitespace()).trim_end_matches(['.', ' ']).trim().to_string();
-    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
-    const RESERVED: &[&str] = &["CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"];
-    if RESERVED.contains(&stem.as_str()) {
-        name = format!("_{name}");
-    }
-    if name.len() > MAX_NAME_BYTES {
+    // Shortened first, as the cut can leave a reserved name behind; one
+    // byte is kept for the "_" such a name is given.
+    let most = MAX_NAME_BYTES - 1;
+    if name.len() > most {
         let ext = name.rsplit_once('.').map(|(_, e)| e.to_string()).filter(|e| e.len() <= 10);
-        let keep = MAX_NAME_BYTES - ext.as_ref().map_or(0, |e| e.len() + 1);
+        let keep = most - ext.as_ref().map_or(0, |e| e.len() + 1);
         let mut stem = String::new();
         for c in name.chars() {
             if stem.len() + c.len_utf8() > keep {
@@ -381,6 +379,11 @@ pub fn sanitise_name(offered: &str) -> String {
             Some(ext) => format!("{stem}.{ext}"),
             None => stem.to_string(),
         };
+    }
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    const RESERVED: &[&str] = &["CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"];
+    if RESERVED.contains(&stem.as_str()) {
+        name = format!("_{name}");
     }
     if name.is_empty() { "file".to_string() } else { name }
 }
@@ -591,6 +594,34 @@ pub fn discard_part(t: &Transfer) {
 
 #[cfg(test)]
 mod tests {
+    /// Whatever is offered, what comes out is one safe file name.
+    #[test]
+    fn no_offered_name_comes_out_unsafe() {
+        let parts = ["a", "CON", "nul", "COM1", " ", ".", "/", "\\", ":", "\n", "\u{202e}", "é", "💥", "txt"];
+        let mut seed = 1u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let check = |offered: &str| {
+            let name = sanitise_name(offered);
+            let stem = name.split('.').next().unwrap().trim_end().to_ascii_uppercase();
+            assert!(!name.is_empty() && name.len() <= MAX_NAME_BYTES, "{offered:?} gave {name:?}");
+            assert!(!name.contains(['/', '\\', ':', '\n']) && !name.starts_with(['.', ' ']) && !name.ends_with(['.', ' ']), "{offered:?} gave {name:?}");
+            assert!(!["CON", "PRN", "AUX", "NUL", "COM1", "LPT1"].contains(&stem.as_str()), "{offered:?} gave {name:?}");
+        };
+        check(&format!("CON{}x", " ".repeat(300)));
+        check(&format!("nul{}.{}", " ".repeat(300), "e".repeat(20)));
+        for _ in 0..20_000 {
+            let mut offered = String::new();
+            for _ in 0..next(8) {
+                let part = parts[next(parts.len())];
+                offered.push_str(&part.repeat(if next(10) == 0 { 250 } else { 1 }));
+            }
+            check(&offered);
+        }
+    }
+
     #[test]
     fn claiming_a_name_holds_it_and_leaves_what_was_there() {
         let dir = std::env::temp_dir().join(format!("swarm-claim-{}", std::process::id()));

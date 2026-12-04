@@ -39,6 +39,7 @@ h264, h265    The stream as the graphics-chip decoders read it before the
               chip does (media's h264 and h265: SPS, PPS, slice headers).
 codes         Pasted or scanned text: a contact's code, a code for adding
               a device, a peers list.
+names         An offered file name: what it's saved as is one safe name.
 mdns          A packet from anyone on the network (swarm_core::mdns):
               read as a query and as an answer.
 
