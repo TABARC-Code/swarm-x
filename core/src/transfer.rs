@@ -360,7 +360,8 @@ pub fn sanitise_name(offered: &str) -> String {
     let mut name: String = last.chars().map(|c| if !crate::text::is_single_line(c.encode_utf8(&mut [0; 4])) || FORBIDDEN.contains(&c) { '_' } else { c }).collect();
     // Dots and spaces together: " .bashrc" is still a hidden file once
     // trimmed.
-    name = name.trim_start_matches(|c: char| c == '.' || c.is_whitespace()).trim_end_matches(['.', ' ']).trim().to_string();
+    let dot_or_space = |c: char| c == '.' || c.is_whitespace();
+    name = name.trim_matches(dot_or_space).to_string();
     // Shortened first, as the cut can leave a reserved name behind; one
     // byte is kept for the "_" such a name is given.
     let most = MAX_NAME_BYTES - 1;
@@ -374,7 +375,7 @@ pub fn sanitise_name(offered: &str) -> String {
             }
             stem.push(c);
         }
-        let stem = stem.trim_end_matches(['.', ' ']);
+        let stem = stem.trim_end_matches(dot_or_space);
         name = match ext {
             Some(ext) => format!("{stem}.{ext}"),
             None => stem.to_string(),
@@ -667,6 +668,10 @@ mod tests {
         assert_eq!(sanitise_name(" .bashrc"), "bashrc");
         assert_eq!(sanitise_name(" . .profile"), "profile");
         assert_eq!(sanitise_name(".."), "file");
+        // Other kinds of space after a dot (found by fuzzing).
+        assert_eq!(sanitise_name("a.\u{a0}"), "a");
+        assert_eq!(sanitise_name("a .\u{3000}. "), "a");
+        assert_eq!(sanitise_name(&format!("{}.\u{a0}{}", "x".repeat(196), "y".repeat(100))), "x".repeat(196));
         for device in ["CONIN$", "conout$.txt", "COM0", "LPT0.log", "COM\u{b9}", "lpt\u{b3}.dat"] {
             assert_eq!(sanitise_name(device), format!("_{device}"));
         }
