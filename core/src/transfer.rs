@@ -392,17 +392,31 @@ pub fn part_path(t: &Transfer) -> PathBuf {
 }
 
 /// `name` in `dir`, or `name (1).ext`, `name (2).ext`, ... — the first
-/// that isn't taken.
+/// that isn't taken. A link that points nowhere still takes its name.
 pub fn unique_destination(dir: &Path, name: &str) -> PathBuf {
     let first = dir.join(name);
-    if !first.exists() {
+    let free = |p: &Path| fs::symlink_metadata(p).is_err();
+    if free(&first) {
         return first;
     }
     let (stem, ext) = match name.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
         _ => (name, String::new()),
     };
-    (1..).map(|n| dir.join(format!("{stem} ({n}){ext}"))).find(|p| !p.exists()).expect("some number is free")
+    (1..).map(|n| dir.join(format!("{stem} ({n}){ext}"))).find(|p| free(p)).expect("some number is free")
+}
+
+/// Takes a free name for `name` in `dir` by creating it, empty, so that
+/// nothing else can arrive there between choosing it and using it.
+fn claim_destination(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    loop {
+        let path = unique_destination(dir, name);
+        match fs::File::create_new(&path) {
+            Ok(_) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// A file's size and SHA-256, read through once.
@@ -560,8 +574,11 @@ pub fn finish(t: &Transfer, arrived: Option<[u8; 32]>) -> anyhow::Result<PathBuf
         anyhow::bail!("the file that arrived doesn't match what was offered (checksum mismatch; {came}) — discarded");
     }
     let _guard = store::lock();
-    let destination = unique_destination(&t.path, &t.name);
-    fs::rename(&part, &destination)?;
+    let destination = claim_destination(&t.path, &t.name)?;
+    if let Err(e) = fs::rename(&part, &destination) {
+        let _ = fs::remove_file(&destination);
+        return Err(e.into());
+    }
     Ok(destination)
 }
 
@@ -574,6 +591,30 @@ pub fn discard_part(t: &Transfer) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn claiming_a_name_holds_it_and_leaves_what_was_there() {
+        let dir = std::env::temp_dir().join(format!("swarm-claim-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.txt"), "mine").unwrap();
+        assert_eq!(claim_destination(&dir, "a.txt").unwrap(), dir.join("a (1).txt"));
+        assert_eq!(claim_destination(&dir, "a.txt").unwrap(), dir.join("a (2).txt"));
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "mine");
+        assert!(claim_destination(&dir.join("gone"), "a.txt").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_in_the_folder_counts_as_a_taken_name() {
+        let dir = std::env::temp_dir().join(format!("swarm-taken-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(dir.join("nowhere"), dir.join("x.txt")).unwrap();
+        assert_eq!(unique_destination(&dir, "x.txt"), dir.join("x (1).txt"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     fn scratch(label: &str) -> PathBuf {
