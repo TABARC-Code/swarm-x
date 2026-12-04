@@ -1,0 +1,35 @@
+diff -ruN -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock a/items/text.rs b/items/text.rs
+--- a/items/text.rs
++++ b/items/text.rs
+@@ -314,20 +314,26 @@
+                 click_count: _,
+                 touch_finger_id: _,
+             } => {
++                // swarm: only a link takes the pointer; elsewhere it goes
++                // on to what's beneath (text to select, a long press).
+                 if let Some(link) = find_link(position) {
+                     *cursor = super::MouseCursorInner::BuiltIn(super::BuiltInMouseCursor::Pointer);
+                     Self::FIELD_OFFSETS.link_clicked().apply_pin(self).call(&(link.into(),));
++                    InputEventResult::EventAccepted
++                } else {
++                    InputEventResult::EventIgnored
+                 }
+-                InputEventResult::EventAccepted
+             }
+             #[cfg(feature = "shared-parley")]
+-            MouseEvent::Moved { position, .. }
+-            | MouseEvent::Pressed { position, .. }
+-            | MouseEvent::Released { position, .. } => {
++            // The left button only: a right-click on a link goes on too
++            // (to a menu beneath).
++            MouseEvent::Moved { position, .. } | MouseEvent::Pressed { position, button: PointerEventButton::Left, .. } => {
+                 if find_link(position).is_some() {
+                     *cursor = super::MouseCursorInner::BuiltIn(super::BuiltInMouseCursor::Pointer);
++                    InputEventResult::EventAccepted
++                } else {
++                    InputEventResult::EventIgnored
+                 }
+-                InputEventResult::EventAccepted
+             }
+             _ => InputEventResult::EventIgnored,
+         }

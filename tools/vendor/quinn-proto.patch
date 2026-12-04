@@ -1,0 +1,190 @@
+diff -ruN -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock a/src/config/transport.rs b/src/config/transport.rs
+--- a/src/config/transport.rs
++++ b/src/config/transport.rs
+@@ -43,6 +43,7 @@
+     pub(crate) ack_frequency_config: Option<AckFrequencyConfig>,
+ 
+     pub(crate) persistent_congestion_threshold: u32,
++    pub(crate) max_probe_interval: Option<Duration>,
+     pub(crate) keep_alive_interval: Option<Duration>,
+     pub(crate) crypto_buffer_size: usize,
+     pub(crate) allow_spin: bool,
+@@ -256,6 +257,18 @@
+         self
+     }
+ 
++    /// The longest an established connection waits between probes (PTOs) while what it's sent
++    /// goes unacknowledged, however many have gone unanswered — never less than the quickest
++    /// round trip seen and the peer's ACK delay (swarm's change).
++    ///
++    /// Defaults to `None`: probes back off exponentially, as RFC 9002 has it, so a link that's
++    /// gone for a few seconds and then back isn't probed again for as long again, and nothing's
++    /// sent meanwhile.
++    pub fn max_probe_interval(&mut self, value: Option<Duration>) -> &mut Self {
++        self.max_probe_interval = value;
++        self
++    }
++
+     /// Period of inactivity before sending a keep-alive packet
+     ///
+     /// Keep-alive packets prevent an inactive but otherwise healthy connection from timing out.
+@@ -389,6 +402,7 @@
+             ack_frequency_config: None,
+ 
+             persistent_congestion_threshold: 3,
++            max_probe_interval: None,
+             keep_alive_interval: None,
+             crypto_buffer_size: 16 * 1024,
+             allow_spin: true,
+@@ -425,6 +439,7 @@
+             pad_to_mtu,
+             ack_frequency_config,
+             persistent_congestion_threshold,
++            max_probe_interval,
+             keep_alive_interval,
+             crypto_buffer_size,
+             allow_spin,
+@@ -457,6 +472,7 @@
+                 "persistent_congestion_threshold",
+                 persistent_congestion_threshold,
+             )
++            .field("max_probe_interval", max_probe_interval)
+             .field("keep_alive_interval", keep_alive_interval)
+             .field("crypto_buffer_size", crypto_buffer_size)
+             .field("allow_spin", allow_spin)
+diff -ruN -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock a/src/connection/mod.rs b/src/connection/mod.rs
+--- a/src/connection/mod.rs
++++ b/src/connection/mod.rs
+@@ -222,6 +222,9 @@
+     //
+     /// The number of times a PTO has been sent without receiving an ack.
+     pto_count: u32,
++    /// swarm: when the PTO last fired, which `max_probe_interval` counts from as well as from
++    /// the last ack-eliciting packet (see `pto_time_and_space`).
++    last_pto: Option<Instant>,
+ 
+     //
+     // Congestion Control
+@@ -344,6 +347,7 @@
+             next_bundled_ack_time: None,
+ 
+             pto_count: 0,
++            last_pto: None,
+ 
+             app_limited: false,
+             receiving_ecn: false,
+@@ -1686,6 +1690,7 @@
+         };
+         self.spaces[space].loss_probes = self.spaces[space].loss_probes.saturating_add(count);
+         self.pto_count = self.pto_count.saturating_add(1);
++        self.last_pto = Some(now);
+         self.set_loss_detection_timer(now);
+     }
+ 
+@@ -1842,6 +1847,7 @@
+         }
+ 
+         let mut result = None;
++        let mut capped = false;
+         for space in SpaceId::iter() {
+             if !self.spaces[space].has_in_flight() {
+                 continue;
+@@ -1853,11 +1859,31 @@
+                 }
+                 // Include max_ack_delay and backoff for ApplicationData.
+                 duration += self.ack_frequency.max_ack_delay_for_pto() * backoff;
++                // Never sooner than an answer could come on the quickest round trip seen: not
++                // the smoothed one, which a single late ACK (one held up while the link was
++                // gone) can put at seconds.
++                if let Some(max) = self.config.max_probe_interval {
++                    let most = max.max(self.path.rtt.min() + self.ack_frequency.max_ack_delay_for_pto());
++                    capped = duration > most;
++                    duration = duration.min(most);
++                }
+             }
+             let last_ack_eliciting = match self.spaces[space].time_of_last_ack_eliciting_packet {
+                 Some(time) => time,
+                 None => continue,
+             };
++            // swarm: capped, the wait no longer grows with each PTO, so counted only from the last
++            // packet sent it would end where it ended before: a PTO that fired would set its next
++            // one already past. Nothing goes wrong while the probes go out (each moves the last
++            // packet sent on), but while they can't (the socket's send buffer full) every turn of
++            // the driver fired it again, queueing two more probes each time, millions in a second
++            // or two; once the socket took them again, they went out one tiny packet each, with
++            // no congestion control or pacing, for as long as it took (the server's flood,
++            // 2026-11-14 and -16). So it's counted from the last PTO too: one at most each wait.
++            let last_ack_eliciting = match (capped, self.last_pto) {
++                (true, Some(pto)) => last_ack_eliciting.max(pto),
++                _ => last_ack_eliciting,
++            };
+             let pto = last_ack_eliciting + duration;
+             if result.is_none_or(|(earliest_pto, _)| pto < earliest_pto) {
+                 result = Some((pto, space));
+diff -ruN -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock a/src/tests/mod.rs b/src/tests/mod.rs
+--- a/src/tests/mod.rs
++++ b/src/tests/mod.rs
+@@ -3951,6 +3951,63 @@
+ }
+ 
+ #[test]
++/// swarm: with `max_probe_interval` capping the wait, a PTO that fires while the socket can't take
++/// anything (send buffer full: the driver handles its timers but nothing goes out) must not fire
++/// again at once: otherwise each turn of the driver queues two more probes, and once the socket
++/// takes them they all go out, a flood of tiny packets.
++fn capped_probe_interval_does_not_pile_up_probes_while_nothing_can_be_sent() {
++    let _guard = subscribe();
++    let mut transport = TransportConfig::default();
++    transport.max_probe_interval(Some(Duration::from_millis(250)));
++    let mut config = client_config();
++    config.transport_config(Arc::new(transport));
++    let mut pair = Pair::default();
++    let (client_ch, _) = pair.connect_with(config);
++    pair.drive();
++
++    // Everything the client sends from here on is lost, so its probes go unanswered and the wait
++    // between them grows to the cap.
++    pair.mtu = 0;
++    pair.client_conn_mut(client_ch).ping();
++    let mut buf = Vec::new();
++    let mut now = pair.time;
++    let client = pair.client_conn_mut(client_ch);
++    while client.poll_transmit(now, 10, &mut buf).is_some() {
++        buf.clear();
++    }
++    for _ in 0..10 {
++        now = client.poll_timeout().unwrap();
++        client.handle_timeout(now);
++        while client.poll_transmit(now, 10, &mut buf).is_some() {
++            buf.clear();
++        }
++    }
++
++    // The socket stops taking anything: the driver keeps handling expired timers without sending.
++    let deadline = client.poll_timeout().unwrap();
++    let mut now = deadline;
++    for _ in 0..10_000 {
++        if client.poll_timeout().is_some_and(|t| t <= now) {
++            client.handle_timeout(now);
++        }
++        now += Duration::from_micros(1);
++    }
++    assert!(
++        client.poll_timeout().unwrap() > now,
++        "the PTO fired and set its next one already past"
++    );
++
++    // Writable again: one PTO's probes, not thousands.
++    let mut sent = 0;
++    while let Some(transmit) = client.poll_transmit(now, 10, &mut buf) {
++        sent += transmit.segment_size.map_or(1, |s| transmit.size.div_ceil(s));
++        buf.clear();
++        assert!(sent < 100, "a flood of probes");
++    }
++    assert!(sent <= 2, "{sent} probes");
++}
++
++#[test]
+ fn min_mtu_limits_application_loss_probes() {
+     let _guard = subscribe();
+     const MIN_MTU: u16 = 1280;

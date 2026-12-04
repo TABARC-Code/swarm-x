@@ -38,6 +38,23 @@ jobs:
           # Mitigated, not fixed: the serial backend is forced and core/build.rs fails the build otherwise.
           cargo +stable audit --ignore RUSTSEC-2026-0620 --file "$GITHUB_WORKSPACE/${{ matrix.lockfile }}"
 
+  supply-chain:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Vendored crates are as published, plus their patches
+        run: tools/check-vendor.sh
+      - name: Licences and sources
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+          cargo install cargo-deny --locked --version '=0.19.9'
+          cargo deny --locked check licenses sources
+          cargo deny --locked --manifest-path fuzz/Cargo.toml check sources
+
   secrets:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

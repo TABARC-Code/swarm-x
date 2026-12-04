@@ -1,0 +1,202 @@
+diff -ruN -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock a/java/SlintAndroidJavaHelper.java b/java/SlintAndroidJavaHelper.java
+--- a/java/SlintAndroidJavaHelper.java
++++ b/java/SlintAndroidJavaHelper.java
+@@ -158,6 +158,16 @@
+             mAnchorPosition = Selection.getSelectionEnd(this);
+             mPreeditStart = BaseInputConnection.getComposingSpanStart(this);
+             mPreeditEnd = BaseInputConnection.getComposingSpanEnd(this);
++            // In a password field, what the keyboard is still composing goes
++            // to the window as typed: Slint keeps a preedit out of the
++            // field's text, so a keyboard that composes even there (Android
++            // 10's own, in a car) left the last word half-highlighted and
++            // out of what Enter took. The keyboard's composing goes on as
++            // before here, so its own corrections still land.
++            if (isPassword()) {
++                mPreeditStart = -1;
++                mPreeditEnd = -1;
++            }
+             SlintAndroidJavaHelper.updateText(mText, mCursorPosition, mAnchorPosition, mPreeditStart, mPreeditEnd);
+         }
+     }
+@@ -169,6 +179,16 @@
+         mEditable = new SlintEditable();
+     }
+ 
++    /** A password field, of any kind: what's typed there is never
++     *  composed into anything else. */
++    private boolean isPassword() {
++        int variation = mInputType & EditorInfo.TYPE_MASK_VARIATION;
++        return (mInputType & EditorInfo.TYPE_MASK_CLASS) == EditorInfo.TYPE_CLASS_TEXT
++                && (variation == EditorInfo.TYPE_TEXT_VARIATION_PASSWORD
++                        || variation == EditorInfo.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
++                        || variation == EditorInfo.TYPE_TEXT_VARIATION_WEB_PASSWORD);
++    }
++
+     @Override
+     public boolean onCheckIsTextEditor() {
+         return true;
+@@ -180,7 +200,16 @@
+         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI;
+         outAttrs.initialSelStart = mCursorPosition;
+         outAttrs.initialSelEnd = mAnchorPosition;
++        // A new connection (the type changed, say) ends what the old one's
++        // keyboard had begun: Android drops its endBatchEdit, and the count
++        // would never come back to nought, holding back all typed after.
++        mInBatch = 0;
++        if (mPending) {
++            mEditable.update();
++        }
+         return new BaseInputConnection(this, true) {
++            private int mDepth = 0;
++
+             @Override
+             public Editable getEditable() {
+                 return mEditable;
+@@ -188,13 +217,18 @@
+ 
+             @Override
+             public boolean beginBatchEdit() {
++                mDepth += 1;
+                 mInBatch += 1;
+                 return super.beginBatchEdit();
+             }
+ 
+             @Override
+             public boolean endBatchEdit() {
+-                mInBatch -= 1;
++                // Only this connection's own: one replaced counts no more.
++                if (mDepth > 0) {
++                    mDepth -= 1;
++                    mInBatch = Math.max(0, mInBatch - 1);
++                }
+                 if (mInBatch == 0 && mPending) {
+                     mEditable.update();
+                 }
+diff -ruN -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock a/test/InputViewTest.java b/test/InputViewTest.java
+--- a/test/InputViewTest.java
++++ b/test/InputViewTest.java
+@@ -0,0 +1,124 @@
++// Slint's text input view as the phone's keyboard uses it, run on the phone
++// (tools/test-android-input.sh). The keyboard had begun a batch of edits when
++// the field's type changed (the passphrase's eye); Android gave it a new
++// connection and dropped the old one's end of the batch. What it types after
++// must still reach the window. And a keyboard composing in a password field
++// (Android 10's own, in a BYD car) has the whole word given as typed.
++
++import android.content.Context;
++import android.os.Looper;
++import android.text.InputType;
++import android.view.inputmethod.EditorInfo;
++import android.view.inputmethod.InputConnection;
++import java.lang.reflect.Field;
++
++public class InputViewTest {
++    // The text the view last gave the window (Slint's native call, absent
++    // here, fails after it's set).
++    static String given(SlintInputView view) throws Exception {
++        Field f = SlintInputView.class.getDeclaredField("mText");
++        f.setAccessible(true);
++        return (String) f.get(view);
++    }
++
++    static void set(Class<?> c, Object o, String name, Object value) throws Exception {
++        Field f = c.getDeclaredField(name);
++        f.setAccessible(true);
++        f.set(o, value);
++    }
++
++    // The view as its constructor makes it, but without View's, which wants
++    // the window manager an app has and this process hasn't.
++    static SlintInputView made(Context context) throws Exception {
++        Class<?> unsafe = Class.forName("sun.misc.Unsafe");
++        Field theUnsafe = unsafe.getDeclaredField("theUnsafe");
++        theUnsafe.setAccessible(true);
++        SlintInputView view = (SlintInputView) unsafe.getMethod("allocateInstance", Class.class)
++                .invoke(theUnsafe.get(null), SlintInputView.class);
++        set(android.view.View.class, view, "mContext", context);
++        set(SlintInputView.class, view, "mText", "");
++        set(SlintInputView.class, view, "mInputType", InputType.TYPE_CLASS_TEXT);
++        set(SlintInputView.class, view, "selectionRect", new android.graphics.Rect());
++        Class<?> editable = Class.forName("SlintInputView$SlintEditable");
++        java.lang.reflect.Constructor<?> make = editable.getDeclaredConstructor(SlintInputView.class);
++        make.setAccessible(true);
++        set(SlintInputView.class, view, "mEditable", make.newInstance(view));
++        return view;
++    }
++
++    static void type(InputConnection ic, String text) {
++        try {
++            ic.commitText(text, 1);
++        } catch (UnsatisfiedLinkError e) {
++            // Given to the window: Slint's own library isn't loaded here.
++        }
++    }
++
++    static void compose(InputConnection ic, String text) {
++        try {
++            ic.setComposingText(text, 1);
++        } catch (UnsatisfiedLinkError e) {
++            // Given to the window, as above.
++        }
++    }
++
++    static int field(SlintInputView view, String name) throws Exception {
++        Field f = SlintInputView.class.getDeclaredField(name);
++        f.setAccessible(true);
++        return f.getInt(view);
++    }
++
++    public static void main(String[] args) throws Exception {
++        Looper.prepareMainLooper();
++        Class<?> thread = Class.forName("android.app.ActivityThread");
++        Object system = thread.getMethod("systemMain").invoke(null);
++        Context context = (Context) thread.getMethod("getSystemContext").invoke(system);
++
++        SlintInputView view = made(context);
++        int password = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD;
++        int shown = InputType.TYPE_CLASS_TEXT;
++        view.setText("", 0, 0, 0, 0, password);
++
++        InputConnection first = view.onCreateInputConnection(new EditorInfo());
++        type(first, "a");
++        String before = given(view);
++
++        // A batch begun, then the eye: the type changed, a new connection,
++        // and the first's endBatchEdit never comes.
++        first.beginBatchEdit();
++        view.setText(before, 1, 1, 1, 1, shown);
++        InputConnection second = view.onCreateInputConnection(new EditorInfo());
++        type(second, "b");
++        String after = given(view);
++
++        // Were the old end to come late after all, typing still goes on.
++        first.endBatchEdit();
++        type(second, "c");
++        String later = given(view);
++
++        // A keyboard that composes even in a password field (Android 10's
++        // own, in a car): the word it's composing is given to the window as
++        // typed, not as a preedit Slint keeps out of the field's text.
++        SlintInputView secret = made(context);
++        secret.setText("", 0, 0, 0, 0, password);
++        InputConnection keys = secret.onCreateInputConnection(new EditorInfo());
++        compose(keys, "pass");
++        boolean wholeInPassword = given(secret).equals("pass") && field(secret, "mPreeditStart") == -1
++                && field(secret, "mPreeditEnd") == -1;
++        // Elsewhere composing is shown as it was.
++        SlintInputView plain = made(context);
++        plain.setText("", 0, 0, 0, 0, shown);
++        InputConnection words = plain.onCreateInputConnection(new EditorInfo());
++        compose(words, "word");
++        boolean composedInText = field(plain, "mPreeditStart") == 0 && field(plain, "mPreeditEnd") == 4;
++
++        boolean ok = before.equals("a") && after.equals("ab") && later.equals("abc") && wholeInPassword
++                && composedInText;
++        System.out.println("typed a: given \"" + before + "\"; eye, typed b: given \"" + after
++                + "\"; the old end late, typed c: given \"" + later + "\"; composing in a password field: "
++                + (wholeInPassword ? "given as typed" : "a preedit") + "; in a text field: "
++                + (composedInText ? "a preedit" : "not"));
++        System.out.println(ok ? "PASSED" : "FAILED");
++        System.exit(ok ? 0 : 1);
++    }
++}
