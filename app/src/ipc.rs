@@ -413,28 +413,43 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    // The client that never reads has to be a plain file handle: tokio's
+    // pipe client starts a read as soon as it's opened, which empties the
+    // pipe and lets the flush succeed.
     #[cfg(windows)]
-    #[tokio::test]
-    async fn unread_response_does_not_hold_the_listener() {
+    #[test]
+    fn unread_response_does_not_hold_the_listener() {
         use std::time::Duration;
         use tokio::io::AsyncWriteExt;
         use tokio::time::{Instant, timeout};
         let dir = std::env::temp_dir().join(format!("swarm-ipc-unread-{}", std::process::id()));
-        let mut listener = bind(&dir).unwrap();
-        let client = connect(&dir).await.unwrap();
-        let mut server = listener.accept().await.unwrap();
-        server.write_all(b"OK\n").await.unwrap();
-        let result = timeout(Duration::from_secs(3), finish(server, Instant::now() + Duration::from_millis(100))).await;
-        drop(client);
-        assert_eq!(result.unwrap().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let silent = runtime.block_on(async {
+            let mut listener = bind(&dir).unwrap();
+            let silent = connect_blocking(&dir).unwrap();
+            let mut server = listener.accept().await.unwrap();
+            server.write_all(b"OK\n").await.unwrap();
+            let result = timeout(Duration::from_secs(3), finish(server, Instant::now() + Duration::from_millis(100))).await;
+            assert_eq!(result.unwrap().unwrap_err().kind(), io::ErrorKind::TimedOut);
 
-        let client = connect(&dir).await.unwrap();
-        let mut server = listener.accept().await.unwrap();
-        server.write_all(b"OK\n").await.unwrap();
-        let (answer, finished) = tokio::join!(read_answer(client), finish(server, Instant::now() + Duration::from_secs(3)));
-        assert_eq!(answer.as_deref(), Some("OK\n"));
-        finished.unwrap();
-        drop(listener);
+            let client = connect(&dir).await.unwrap();
+            let mut server = listener.accept().await.unwrap();
+            server.write_all(b"OK\n").await.unwrap();
+            let (answer, finished) = tokio::join!(read_answer(client), finish(server, Instant::now() + Duration::from_secs(3)));
+            assert_eq!(answer.as_deref(), Some("OK\n"));
+            finished.unwrap();
+            silent
+        });
+        // Dropping the runtime waits for its blocking threads, so this only
+        // returns if the abandoned flush has let go, with the client still
+        // connected and still silent.
+        let (stopped, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(runtime);
+            let _ = stopped.send(());
+        });
+        wait.recv_timeout(Duration::from_secs(5)).expect("the flush worker is still blocked");
+        drop(silent);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
