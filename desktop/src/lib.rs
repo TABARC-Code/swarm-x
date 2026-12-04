@@ -601,10 +601,15 @@ fn wire(ui: &App, tx: mpsc::UnboundedSender<Action>) {
     on!(on_device_remove, | | Action::DeviceRemove);
     on!(on_device_relay, |yes| Action::DeviceRelay(yes));
     on!(on_device_receive_only, |yes| Action::DeviceReceiveOnly(yes));
-    on!(on_device_bandwidth_limit, |text| Action::DeviceBandwidthLimit(text.to_string()));
-    on!(on_device_receive_limit, |text| Action::DeviceReceiveLimit(text.to_string()));
+    on!(on_device_bandwidth_limit, |at| Action::DeviceBandwidthLimit(at.max(0) as usize));
+    on!(on_device_receive_limit, |at| Action::DeviceReceiveLimit(at.max(0) as usize));
     on!(on_device_address, |text| Action::DeviceAddress(text.to_string()));
     on!(on_contact_address, |text| Action::ContactAddress(text.to_string()));
+    on!(on_rename_contact, |name| Action::RenameContact(name.to_string()));
+    on!(on_set_contact_limit, |at| Action::SetContactLimit(at.max(0) as usize));
+    on!(on_set_contact_cover, |at| Action::SetContactCover(at.max(0) as usize));
+    on!(on_auto_save, |on| Action::AutoSave(on));
+    on!(on_save_folder, | | Action::AutoSave(true));
     on!(on_unblock, |i| Action::Unblock(i as usize));
     on!(on_chat_shown, |shown| Action::ChatShown(shown));
 }
@@ -1534,10 +1539,10 @@ mod tests {
     }
 
     /// Add a contact has a field for their code, which fills the rest in
-    /// as it's pasted and says when it isn't one; Edit takes only the
-    /// addresses from one, and only one of that contact's.
+    /// as it's pasted and says when it isn't one; a contact's Edit, beside
+    /// their name, renames them alone.
     #[test]
-    fn a_pasted_code_fills_in_add_and_edit() {
+    fn a_pasted_code_fills_in_add_and_edit_renames() {
         use base64::Engine as _;
         use i_slint_backend_testing::ElementHandle;
         let (ui, _) = chat_window("");
@@ -1562,16 +1567,18 @@ mod tests {
         let bob = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
         app.set_pd(crate::PeerDetails { shown: true, name: "Bobby".into(), address: "198.51.100.1".into(), key: bob.as_str().into(), ..app.get_pd() });
         redraw();
-        click(ui.window(), middle(&labelled(&ui, "Edit…").expect("Edit…")));
+        let renamed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let got = renamed.clone();
+        app.on_rename_contact(move |name| got.borrow_mut().push(name.to_string()));
+        let edits = all_labelled(&ui, "Edit");
+        assert_eq!(edits.len(), 2, "their name's Edit, and their address's");
+        click(ui.window(), middle(&edits[0]));
         redraw();
-        let code = ElementHandle::find_by_element_id(&ui, "Labelled::edit").next().expect("their new code, first");
-        code.set_accessible_value(&line);
+        assert!(labelled(&ui, "Edit").is_some_and(|e| e.absolute_position().y > edits[0].absolute_position().y), "only the address's Edit left");
+        click(ui.window(), middle(&labelled(&ui, "Save").expect("Save")));
         redraw();
-        assert!(labelled(&ui, "That code is someone else's: its key isn't this contact's. Nothing was changed.").is_some());
-        assert_eq!(ui.get_form_filled(), format!("Bobby|198.51.100.1|{bob}"));
-        code.set_accessible_value(swarm_app::contact::line(&[7; 32], &[], &["203.0.113.9".parse().unwrap()], "Bob"));
-        redraw();
-        assert_eq!(ui.get_form_filled(), format!("Bobby|203.0.113.9|{bob}"), "his name for him kept");
+        assert_eq!(*renamed.borrow(), ["Bobby"], "the name field starts with their name");
+        assert_eq!(all_labelled(&ui, "Edit").len(), 2, "back as it was");
     }
 
     /// Whether something with this label (a button's text, say) is on the window.
@@ -2098,8 +2105,8 @@ mod tests {
         app.set_dd(phone.clone());
         redraw();
         assert!(labelled(&ui, "phone").is_some() && labelled(&ui, "Your device").is_some());
-        assert!(labelled(&ui, "Call").is_some() && labelled(&ui, "Video call").is_some());
-        assert!(labelled(&ui, "Set address").is_some(), "where to try it");
+        assert!(labelled(&ui, "Audio Call").is_some() && labelled(&ui, "Video Call").is_some());
+        assert!(labelled(&ui, "Set its address").is_some() && labelled(&ui, "Edit").is_some(), "where to try it, and no rename");
         let typed_for = |typed: &str| crate::DeviceDetails { typed: typed.into(), ..phone.clone() };
         app.set_dd(typed_for("home.example.net:5000"));
         redraw();
@@ -2113,8 +2120,9 @@ mod tests {
         click(ui.window(), middle(&labelled(&ui, "Relays for your other devices").expect("relaying")));
         app.set_dd(crate::DeviceDetails { name: "desktop".into(), this: true, linked: false, ..phone });
         redraw();
-        assert!(labelled(&ui, "This device").is_some() && labelled(&ui, "Rename").is_some());
-        assert!(labelled(&ui, "Remove…").is_none() && labelled(&ui, "Relays for your other devices").is_none() && labelled(&ui, "Set address").is_none() && labelled(&ui, "Scan its code").is_none());
+        assert!(labelled(&ui, "This device").is_some() && labelled(&ui, "Edit").is_some(), "renamed here");
+        assert!(labelled(&ui, "Max sending").is_some() && labelled(&ui, "Max receiving").is_some());
+        assert!(labelled(&ui, "Remove…").is_none() && labelled(&ui, "Relays for your other devices").is_none() && labelled(&ui, "Set its address").is_none() && labelled(&ui, "Scan its code").is_none());
         app.set_dd(crate::DeviceDetails::default());
         app.set_pd(crate::PeerDetails { me: true, ..Default::default() });
         app.set_device_code("swarm-device:abc?a=fd99::1&s=xyz".into());

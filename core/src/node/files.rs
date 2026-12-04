@@ -129,13 +129,16 @@ pub(super) struct FileWork {
     /// The files being sent them, open while they're asked for (see
     /// `transfer::SourceFile`).
     sources: HashMap<TransferId, transfer::SourceFile>,
+    /// Their own limit (see `settings::contact_limit`): files from them
+    /// are asked for no faster, nor faster than this device's receive limit.
+    pub(super) limit: Option<u64>,
 }
 
 impl FileWork {
     /// `peer`: what this connection's transfers go by (the device's key,
     /// for one of a user's devices); `user`, whose settings they are.
     pub(super) fn new(ctx: Arc<Ctx>, peer: [u8; 32], user: [u8; 32], name: String) -> Self {
-        FileWork { ctx, peer, user, name, pulling: HashMap::new(), known: None, asking: (0.0, Instant::now()), sources: HashMap::new() }
+        FileWork { ctx, peer, user, name, pulling: HashMap::new(), known: None, asking: (0.0, Instant::now()), sources: HashMap::new(), limit: None }
     }
 
     /// Every transfer on record, as last read (see `STORE_FRESH`). Read
@@ -212,7 +215,10 @@ impl FileWork {
         let peer = self.peer;
         let active: Vec<transfer::Transfer> = self.known().iter().filter(|t| t.direction == Direction::In && t.peer == peer && t.state == State::Active).cloned().collect();
         let mut wants = Vec::new();
-        let limit = *self.ctx.receive_limit.borrow();
+        let limit = match (*self.ctx.receive_limit.borrow(), self.limit) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let mut allowance = limit.map(|limit| {
             let per_second = limit as f64 / 8.0;
             let (had, at) = self.asking;

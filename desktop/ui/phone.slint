@@ -1,5 +1,5 @@
 import { Button, CheckBox, LineEdit, ListView, Palette } from "std-widgets.slint";
-import { CodeRead, Roles, Dim, Tip, Look, Page, Panel, FieldLine, AddressSetter, ChoiceLine, Answering, Picker, Labelled, CallButton, WhyButton, DevicePanel, DeviceCodeCard, CallStage, Avatar, RingAvatar, NoPicture, ContactCode, CodeScanner, LevelBar, Chat, TypingBox, PostList, App, FirstRunCard, LockedCard, UnlockCard, WordsCard, SettingsPage, YouEditor, BlockedKeys, TransferList, Asks, Pane, Panes, Setting, Answer, NearbyList, RequestAnswer, TransferAnswer, AvatarStep, SoundStep, NoteKind, RowKind, LineKind, TransferState, PeerState, Controlling, Typing, HelpList, HelpPage, HelpPicture, QrBig, FileColumns } from "parts.slint";
+import { CodeRead, Roles, Dim, Tip, Look, Page, Panel, FieldLine, AddressSetter, ContactDetails, ChoiceLine, Answering, Picker, Labelled, CallButton, WhyButton, DevicePanel, DeviceCodeCard, CallStage, Avatar, RingAvatar, NoPicture, ContactCode, CodeScanner, LevelBar, Chat, TypingBox, PostList, App, FirstRunCard, LockedCard, UnlockCard, WordsCard, SettingsPage, YouEditor, BlockedKeys, TransferList, Asks, Pane, Panes, Setting, Answer, NearbyList, RequestAnswer, TransferAnswer, AvatarStep, SoundStep, NoteKind, RowKind, LineKind, TransferState, PeerState, Controlling, Typing, HelpList, HelpPage, HelpPicture, QrBig, FileColumns } from "parts.slint";
 
 // A tab: lit and underlined while it's the view.
 component NavTab inherits Rectangle {
@@ -418,42 +418,8 @@ export component PhoneWindow inherits Window {
                 }
 
                 if open && view == Pane.peers && peer-form == 0: Page {
-                    if App.pd.shown && (App.pd.pictured || App.pd.says != ""): HorizontalLayout {
-                        spacing: 12px; alignment: start;
-                        if App.pd.pictured: Avatar { source: App.pd-avatar; width: 80px; }
-                        if App.pd.says != "": Text { text: "“" + App.pd.says + "”"; color: Dim.text; font-italic: true; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
-                    }
-                    if App.pd.shown: FieldLine { label: "status"; value: App.pd.status; label-width: 90px; }
-                    if App.pd.shown: VerticalLayout {
-                        spacing: 2px;
-                        for f[i] in App.pd-places: FieldLine { label: f.label; value: f.value; label-width: 90px; padding-top: i > 0 && f.label != "" ? 6px : 0px; }
-                    }
-                    if App.pd.shown: AddressSetter { current: App.pd.address; help: "Where to find them, if they've moved or you've a better address for them: an IP address or host name (a dynamic-DNS name, say, looked up at each try, so they're still found when the IP behind it changes), with :port if it isn't 1977; several are separated by commas. Or paste a swarm: code they've sent. Kept in place of what was there, on all your devices, and tried at once."; set(text) => { App.contact-address(text); focus-keys(); } }
-                    if App.pd.shown: FieldLine { label: "key"; value: App.pd.key; label-width: 90px; }
-                    if App.pd.shown: FieldLine { label: "cover"; value: App.pd.cover; label-width: 90px; }
-                    if App.pd.shown: FieldLine { label: "their files"; value: App.pd.files; label-width: 90px; }
-                    if App.pd.shown: ChoiceLine { label: "their calls"; model: Answering.choices; current: App.pd.answer-index; label-width: 90px; chosen(i) => { App.set-answer(i); focus-keys(); } }
-                    if App.pd.shown: ChoiceLine { label: "messages"; model: Answering.timers; current: App.pd.timer-index; label-width: 90px; chosen(i) => { App.set-timer(i); focus-keys(); } }
-                    if App.pd.shown: GridLayout {
-                        spacing: 6px;
-                        Row {
-                            Button { text: "Chat"; primary: true; clicked => { to-chat(); } }
-                            Button { text: "Send a file"; clicked => { App.send-file(); focus-keys(); } }
-                        }
-                        Row {
-                            WhyButton { text: "Call"; why: App.call.call-why; clicked => { App.place-call(false); focus-keys(); } }
-                            WhyButton { text: "Video call"; why: App.call.video-why; clicked => { App.place-call(true); focus-keys(); } }
-                        }
-                        Row {
-                            Button { text: "Add people…"; clicked => { picking = 3; } }
-                        }
-                        Row {
-                            Button { text: "Edit…"; clicked => { open-peer-form(true); } }
-                            Button { text: App.peer.asked ? "Cancel request…" : "Delete…"; clicked => { App.remove-peer(); focus-keys(); } }
-                        }
-                    }
-                    if App.pd.shown: ContactCode { theirs: true; side: 240px; }
-                    if App.dd.shown: DevicePanel { label-width: 90px; done => { focus-keys(); } }
+                    if App.pd.shown: ContactDetails { phone: true; label-width: 150px; chat => { to-chat(); } add-people => { picking = 3; } done => { focus-keys(); } }
+                    if App.dd.shown: DevicePanel { done => { focus-keys(); } }
                     if App.pd.me && App.device-code != "": DeviceCodeCard { side: 240px; done => { focus-keys(); } }
                     if App.pd.me: HorizontalLayout {
                         spacing: 12px; alignment: start;

@@ -743,10 +743,6 @@ pub(super) fn render_identity(frame: &mut Frame, area: Rect, app: &App) {
     let discoverable = app.node.discoverable().on;
     lines.push(look::field("discoverable on this network", 23, if discoverable { "on — d: turn off" } else { "off — d: turn on" }.to_string()));
     lines.push(Line::from(Span::styled("  anyone on the same network sees your name, key and address there (mDNS), under Add a contact; set on one of your devices, it's on all of them", dim)));
-    if !outside.is_empty() {
-        lines.push(Line::from(Span::styled("  they see you at", dim)));
-        lines.extend(outside.iter().map(|(a, who)| Line::from(vec![Span::raw(format!("  {a}")), Span::styled(format!("  ({})", who.join(", ")), dim)])));
-    }
     lines.push(Line::from(""));
     let reach: Vec<_> = global_addresses().into_iter().chain(outside.iter().map(|(a, _)| *a)).chain(local_addresses()).collect();
     let line = swarm_app::contact::line(&me, &manual.items, &reach, &my_name().unwrap_or_default());

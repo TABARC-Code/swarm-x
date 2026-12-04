@@ -9,7 +9,8 @@
 //!   does comes from its own devices ("Virtual core XTEST pointer").
 //!
 //! All this on a connection of its own, with a thread watching a second
-//! one for your input and a changed keyboard layout. And `keep_above`
+//! one for your input and a changed keyboard layout: started only once
+//! control's allowed (`start`), not when opened to see whether it could be. And `keep_above`
 //! keeps the bar saying you're being controlled over everything else.
 
 use swarm_core::lock::Locked;
@@ -69,11 +70,15 @@ pub struct X11Injector {
     /// Wheel turned short of a notch, in 120ths, across and down.
     wheel: (i32, i32),
     seen: Arc<Seen>,
+    /// The display and screen, for the watching thread's connection.
+    display: Option<String>,
+    screen: usize,
     watcher: Option<std::thread::JoinHandle<()>>,
 }
 
 impl X11Injector {
-    /// On the display `display` names (`None`: `DISPLAY`).
+    /// On the display `display` names (`None`: `DISPLAY`). Nothing
+    /// watched yet: that waits for `start`.
     pub fn open(display: Option<&str>) -> Result<X11Injector> {
         let (conn, screen) = x11rb::connect(display).context("connecting to the X11 display")?;
         let root = conn.setup().roots[screen].root;
@@ -93,17 +98,24 @@ impl X11Injector {
             buttons: Vec::new(),
             wheel: (0, 0),
             seen: Arc::new(Seen::default()),
+            display: display.map(str::to_string),
+            screen,
             watcher: None,
         };
         injector.read_map()?;
         injector.spares = (first..=last).rev().filter(|&code| injector.keysyms(code).iter().all(|&s| s == 0)).take(SPARES).map(|code| (code, 0, 0)).collect();
-        let (watch, seen) = (x11rb::connect(display).context("connecting to the X11 display")?.0, injector.seen.clone());
-        injector.watcher = Some(std::thread::Builder::new().name("x11-control".into()).spawn(move || {
+        Ok(injector)
+    }
+
+    /// The thread watching for your own input and a changed layout.
+    fn watch(&mut self) -> Result<()> {
+        let (watch, seen, screen) = (x11rb::connect(self.display.as_deref()).context("connecting to the X11 display")?.0, self.seen.clone(), self.screen);
+        self.watcher = Some(std::thread::Builder::new().name("x11-control".into()).spawn(move || {
             if let Err(e) = watch_input(watch, screen, &seen) {
                 eprintln!("{} watching for your own input: {e:#}", crate::unix_now());
             }
         })?);
-        Ok(injector)
+        Ok(())
     }
 
     fn read_map(&mut self) -> Result<()> {
@@ -251,6 +263,15 @@ pub(crate) fn named(key: char) -> Option<Keysym> {
 }
 
 impl Injector for X11Injector {
+    fn start(&mut self) -> Option<String> {
+        if self.watcher.is_none() {
+            if let Err(e) = self.watch() {
+                eprintln!("{} watching for your own input: {e:#}", crate::unix_now());
+            }
+        }
+        None
+    }
+
     fn pointer(&mut self, x: f64, y: f64) -> Result<()> {
         let (left, top, width, height) = self.area;
         let x = left as f64 + (x * (width.max(1) - 1) as f64).round();
@@ -521,6 +542,9 @@ mod tests {
         conn.sync().unwrap();
 
         let mut injector = X11Injector::open(Some(&xvfb.1)).unwrap();
+        assert!(injector.watcher.is_none(), "watching before control was allowed");
+        assert!(injector.start().is_none());
+        assert!(injector.watcher.is_some(), "not watching once allowed");
         std::thread::sleep(Duration::from_millis(300));
 
         injector.pointer(0.5, 0.25).unwrap();

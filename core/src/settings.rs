@@ -148,6 +148,26 @@ pub fn set_auto_control(path: &Path, peer: &[u8; 32], on: bool) -> std::io::Resu
     set(path, &auto_control_key(peer), if on { "yes" } else { "no" })
 }
 
+fn contact_limit_key(peer: &[u8; 32]) -> String {
+    format!("limit.{}", URL_SAFE_NO_PAD.encode(peer))
+}
+
+/// The most that goes between this device and `peer` (their root key),
+/// in bits a second, each way, if it's limited: what's sent them is held
+/// under it, and they're asked to send no more (see `peer::Session`).
+/// This device's own, as its link is.
+pub fn contact_limit(path: &Path, peer: &[u8; 32]) -> Option<u64> {
+    get(path, &contact_limit_key(peer))?.parse().ok().filter(|&l: &u64| l > 0)
+}
+
+/// Sets (or, `None`, clears) `peer`'s limit.
+pub fn set_contact_limit(path: &Path, peer: &[u8; 32], limit: Option<u64>) -> std::io::Result<()> {
+    if limit.is_none() && get(path, &contact_limit_key(peer)).is_none() {
+        return Ok(());
+    }
+    set(path, &contact_limit_key(peer), &limit.unwrap_or(0).to_string())
+}
+
 fn receive_to_key(peer: &[u8; 32]) -> String {
     format!("receive_to.{}", URL_SAFE_NO_PAD.encode(peer))
 }
@@ -221,7 +241,7 @@ pub fn set_asked(path: &Path, peer: &[u8; 32], on: bool) -> std::io::Result<()> 
 }
 
 /// Forgets everything set for `peer` (their root key): auto-answer,
-/// control without asking,
+/// control without asking, their limit,
 /// the folder their files go to unasked, being named after themselves,
 /// their having removed us, our request to them —
 /// for a peer who's been removed, so adding them again some day starts
@@ -229,7 +249,7 @@ pub fn set_asked(path: &Path, peer: &[u8; 32], on: bool) -> std::io::Result<()> 
 pub fn forget_peer(path: &Path, peer: &[u8; 32]) -> std::io::Result<()> {
     let _guard = crate::store::lock();
     let Ok(text) = crate::store::read(path) else { return Ok(()) };
-    let theirs = [auto_answer_key(peer), auto_control_key(peer), receive_to_key(peer), named_after_them_key(peer), removed_us_key(peer), asked_key(peer)].map(|k| format!("{k}="));
+    let theirs = [auto_answer_key(peer), auto_control_key(peer), contact_limit_key(peer), receive_to_key(peer), named_after_them_key(peer), removed_us_key(peer), asked_key(peer)].map(|k| format!("{k}="));
     let kept: Vec<&str> = text.lines().filter(|line| !theirs.iter().any(|k| line.starts_with(k.as_str()))).collect();
     if kept.len() == text.lines().count() {
         return Ok(());
@@ -251,6 +271,7 @@ mod tests {
             set_auto_control(&path, &key, true).unwrap();
             set_receive_to(&path, &key, Some(Path::new("/srv/in"))).unwrap();
             set_named_after_them(&path, &key, true).unwrap();
+            set_contact_limit(&path, &key, Some(128_000)).unwrap();
         }
         set(&path, "downloads", "/home/me").unwrap();
         forget_peer(&path, &gone).unwrap();
@@ -258,7 +279,9 @@ mod tests {
         assert!(!auto_control(&path, &gone));
         assert_eq!(receive_to(&path, &gone), None);
         assert!(!named_after_them(&path, &gone));
+        assert_eq!(contact_limit(&path, &gone), None);
         assert_eq!(auto_answer(&path, &stays), AutoAnswer::Voice);
+        assert_eq!(contact_limit(&path, &stays), Some(128_000));
         assert!(auto_control(&path, &stays));
         assert!(receive_to(&path, &stays).is_some() && named_after_them(&path, &stays));
         assert_eq!(get(&path, "downloads").as_deref(), Some("/home/me"));

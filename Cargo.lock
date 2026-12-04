@@ -6148,7 +6148,7 @@ dependencies = [
 
 [[package]]
 name = "swarm-android"
-version = "3.0.0"
+version = "4.0.0"
 dependencies = [
  "anyhow",
  "jni 0.21.1",
@@ -6162,7 +6162,7 @@ dependencies = [
 
 [[package]]
 name = "swarm-app"
-version = "3.0.0"
+version = "4.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6195,7 +6195,7 @@ dependencies = [
 
 [[package]]
 name = "swarm-cli"
-version = "3.0.0"
+version = "4.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6214,7 +6214,7 @@ dependencies = [
 
 [[package]]
 name = "swarm-core"
-version = "3.0.0"
+version = "4.0.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -6247,7 +6247,7 @@ dependencies = [
 
 [[package]]
 name = "swarm-desktop"
-version = "3.0.0"
+version = "4.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6265,7 +6265,7 @@ dependencies = [
 
 [[package]]
 name = "swarm-media"
-version = "3.0.0"
+version = "4.0.0"
 dependencies = [
  "anyhow",
  "libc",

@@ -134,7 +134,7 @@ export struct Detail { label: string, value: string }
 // relay for), and whether it receives connections only (this one's own).
 // answer-index: how its calls are answered here, of App's answer
 // choices (Answering.choices).
-export struct DeviceDetails { shown: bool, name: string, status: string, in-use: string, added: string, address: string, typed: string, key: string, this: bool, relay: bool, receive-only: bool, bandwidth-limit: string, receive-limit: string, linked: bool, calls: string, answer-index: int, control: bool }
+export struct DeviceDetails { shown: bool, name: string, status: string, in-use: string, added: string, address: string, typed: string, key: string, this: bool, relay: bool, receive-only: bool, bandwidth-limit: string, receive-limit: string, linked: bool, calls: string, answer-index: int, control: bool, letter: string, ring: int, limit-index: int, receive-index: int }
 
 // Name colours, as roles: 0 you, 1 the other person in a one-to-one
 // chat, 2..11 group members in the order added, 12 anyone else; and for the
@@ -226,9 +226,10 @@ export component HelpLabel inherits Rectangle {
     in property <string> label;
     in property <string> help;
     min-height: 22px;
-    HorizontalLayout {
-        alignment: start;
-        Text { text: root.label; color: Dim.text; vertical-alignment: center; overflow: elide; }
+    // Wrapped, not cut short, when its column is narrow.
+    VerticalLayout {
+        alignment: center;
+        Text { text: root.label; color: Dim.text; vertical-alignment: center; wrap: word-wrap; }
     }
     hover := TouchArea {
         clicked => {
@@ -261,7 +262,8 @@ export component SettingRow inherits HorizontalLayout {
     in property <string> label;
     in property <string> help;
     spacing: 8px;
-    HelpLabel { label: root.label; help: root.help; width: Look.phone ? 118px : 180px; }
+    // Up to 180px, less in a narrow window, leaving room for what's set.
+    HelpLabel { label: root.label; help: root.help; width: Look.phone ? 118px : clamp(root.width * 0.3, 100px, 180px); }
     @children
 }
 
@@ -475,8 +477,8 @@ export component ChoiceLine inherits HorizontalLayout {
 // SetAnswer), and after how long messages delete themselves
 // (disappearing::CHOICES).
 export global Answering {
-    out property <[string]> choices: ["ring as usual", "answered automatically, voice only", "answered automatically, video too"];
-    out property <[string]> timers: ["kept", "deleted after an hour", "deleted after a day", "deleted after a week"];
+    out property <[string]> choices: ["Ring normally", "Answer voice only", "Answer with video"];
+    out property <[string]> timers: ["Keep", "Delete after an hour", "Delete after a day", "Delete after a week"];
 }
 
 // A voice's level, 0 to 1, as a meter shows it (app's meter.rs): green,
@@ -601,8 +603,10 @@ export component CallStage inherits Rectangle {
 export component ContactCode inherits VerticalLayout {
     in property <length> side: 200px;
     in property <bool> theirs;
+    // The code and its line alone, without what they're for.
+    in property <bool> bare;
     spacing: 6px; alignment: start;
-    Text {
+    if !root.bare: Text {
         text: root.theirs ? "Their details at once, to pass on: this code, scanned in someone's Add a contact, or the line under it."
             : "Or all of it at once: this code, scanned in their Add a contact, or the line under it.";
         color: Dim.text; wrap: word-wrap;
@@ -614,7 +618,7 @@ export component ContactCode inherits VerticalLayout {
             TouchArea { mouse-cursor: pointer; clicked => { App.qr-big = root.theirs ? 2 : 1; } }
         }
     }
-    Text { text: "Tap the code to show it full screen."; color: Dim.text; font-size: 11px; wrap: word-wrap; }
+    if !root.bare: Text { text: "Tap the code to show it full screen."; color: Dim.text; font-size: 11px; wrap: word-wrap; }
     TextInput { text: root.theirs ? App.pd.contact : App.me.contact; read-only: true; color: Palette.foreground; wrap: char-wrap; font-size: 11px; }
     if !root.theirs: Text { text: "Anyone who sees the code, in a screenshot or a video call, sees your addresses."; color: Dim.text; font-size: 11px; wrap: word-wrap; }
 }
@@ -1338,6 +1342,17 @@ export struct PeerDetails {
     receive: string,
     me: bool,
     request: bool,
+    // The circle's letter without a picture, and its ring (as Row's).
+    letter: string,
+    ring: int,
+    // The connection in use, or "not connected".
+    in-use: string,
+    // Their limit and cover, as App.pd-limit-choices' and
+    // App.pd-cover-choices' index.
+    limit-index: int,
+    cover-index: int,
+    // Their files are saved without asking (to `receive`).
+    saving: bool,
 }
 
 // Someone asking to be added: what they're called, their key, where
@@ -1598,9 +1613,6 @@ export global App {
     in property <[PostItem]> my-private;
     in property <[string]> global-addresses;
     in property <[string]> local-addresses;
-    // They see you at: where contacts have seen your connections come
-    // from that isn't one of your own addresses (label the IP, value who).
-    in property <[Detail]> seen-at;
 
     // A request.
     in property <RequestDetails> req;
@@ -1610,6 +1622,14 @@ export global App {
     in property <image> pd-avatar;
     in property <image> pd-qr;
     in property <[Detail]> pd-places;
+    // Where they're said to be, and where else they've been seen: one
+    // address a row, the label on the first of each.
+    in property <[Detail]> pd-addresses;
+    in property <[string]> pd-limit-choices;
+    in property <[string]> pd-cover-choices;
+    // This device's limits, sending and receiving (App.dd's indexes).
+    in property <[string]> dd-limit-choices;
+    in property <[string]> dd-receive-choices;
     // Settings: everyone removed or blocked (name, which).
     // Blocked keys, under You: the name each last gave (label) and key.
     in property <[Detail]> blocked;
@@ -1771,10 +1791,20 @@ export global App {
     callback device-remove();
     callback device-relay(bool);
     callback device-receive-only(bool);
-    callback device-bandwidth-limit(string);
-    callback device-receive-limit(string);
+    callback device-bandwidth-limit(int);
+    callback device-receive-limit(int);
     callback device-address(string);
     callback contact-address(string);
+    // The chosen contact renamed here (their name alone).
+    callback rename-contact(string);
+    // Their limit and cover, as App.pd-limit-choices' and
+    // App.pd-cover-choices' index.
+    callback set-contact-limit(int);
+    callback set-contact-cover(int);
+    // Their files saved without asking: on asks for the folder.
+    callback auto-save(bool);
+    // A new folder for their files to be saved in.
+    callback save-folder();
     callback join-user(string, string, string, string);
     callback unblock(int);
     callback quit();
@@ -2001,18 +2031,6 @@ export component YouEditor inherits VerticalLayout {
         label: "Discoverable on this network"; help: "Anyone on the same network (at home, at work) sees your name, key and address here, told by each of your devices on it (mDNS), in their Add a contact, and can ask to add you; you still choose whether to accept. Set on one of your devices, it's on all of them.";
         CheckBox { text: "on"; checked: App.me.discoverable; toggled => { App.set-discoverable(self.checked); root.done(); } }
     }
-    if App.seen-at.length > 0: SettingRow {
-        label: "They see you at"; help: "Where your contacts see your connections come from, when it isn't one of this device's own addresses: behind a router, its public address. Use this puts it in the field above, for you to check (and add :port to) before Set.";
-        VerticalLayout {
-            spacing: 4px; horizontal-stretch: 1;
-            for s in App.seen-at: HorizontalLayout {
-                spacing: 8px;
-                TextInput { text: s.label; read-only: true; color: Palette.foreground; vertical-alignment: center; }
-                Text { text: "(" + s.value + ")"; color: Dim.text; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
-                Button { text: "Use this"; clicked => { new-manual = s.label; } }
-            }
-        }
-    }
 }
 
 // Where a contact or another of your devices is to be found, typed: the
@@ -2036,85 +2054,215 @@ export component AddressSetter inherits HorizontalLayout {
     HelpLabel { label: ""; help: root.help; }
 }
 
-// One of this device's limits (bandwidth, receive): the field holds
-// what's set, to change; Set limit keeps it, and emptied, takes it away.
-component LimitSetter inherits HorizontalLayout {
+// A line of a contact's details: its label, then what's there.
+export component DetailRow inherits HorizontalLayout {
     in property <string> label;
     in property <string> help;
-    in property <string> current;
-    property <string> typed: root.current;
-    callback set(string);
-    changed current => { root.typed = root.current; }
-    spacing: 6px;
-    Text { text: root.label; vertical-alignment: center; }
-    LineEdit {
-        text <=> root.typed; input-method-hints: Typing.exact; placeholder-text: "none (e.g. 2m)"; horizontal-stretch: 1;
-        accepted => { if (root.typed != root.current) { root.set(root.typed); } }
-    }
-    Button { text: "Set limit"; enabled: root.typed != root.current; clicked => { root.set(root.typed); } }
-    HelpLabel { label: ""; help: root.help; }
+    in property <length> label-width: 150px;
+    spacing: 12px;
+    HelpLabel { label: root.label; help: root.help; width: root.label-width; }
+    @children
 }
 
-// One of your devices, chosen under You (App.dd): what's known of it,
-// and what can be done with it. Contacts never see it.
+// A contact's address, as typed: shown, with Edit to change it (an
+// AddressSetter's field, Set address keeping it).
+export component AddressEditor inherits HorizontalLayout {
+    in property <string> current;
+    in property <string> help;
+    in property <bool> clearable;
+    property <bool> editing;
+    callback set(string);
+    spacing: 6px;
+    if !root.editing: TextInput { text: root.current != "" ? root.current : "none"; read-only: true; color: Palette.foreground; horizontal-stretch: 1; wrap: word-wrap; vertical-alignment: center; }
+    if !root.editing: Button { text: "Edit"; clicked => { root.editing = true; } }
+    if root.editing: AddressSetter { current: root.current; help: root.help; clearable: root.clearable; horizontal-stretch: 1; set(text) => { root.editing = false; root.set(text); } }
+    if root.editing: Button { text: "Cancel"; clicked => { root.editing = false; } }
+}
+
+// A contact's details (App.pd), the same in the window and on a phone:
+// their picture and name (Edit renames them here), their code, the lines
+// every contact has, what can be done with them, and where they are.
+export component ContactDetails inherits VerticalLayout {
+    in property <length> label-width: 150px;
+    in property <bool> phone;
+    property <bool> renaming;
+    property <string> rename-text;
+    property <string> shown-key: App.pd.key;
+    changed shown-key => { root.renaming = false; }
+    callback chat();
+    callback add-people();
+    // Something done: the keys back to the window.
+    callback done();
+    // Counted up: Edit their name, as if pressed.
+    in property <int> rename-asked;
+    changed rename-asked => { root.rename-text = App.pd.name; root.renaming = true; }
+    spacing: 8px; alignment: start;
+    HorizontalLayout {
+        spacing: 10px;
+        RingAvatar { source: App.pd-avatar; pictured: App.pd.pictured; letter: App.pd.letter; ring: App.pd.ring; width: 64px; }
+        if !root.renaming: VerticalLayout {
+            alignment: center; spacing: 2px; horizontal-stretch: 1;
+            Text { text: App.pd.name; color: Roles.colour(1); font-weight: 700; wrap: word-wrap; }
+            if App.pd.says != "": Text { text: "“" + App.pd.says + "”"; color: Dim.text; font-italic: true; wrap: word-wrap; }
+        }
+        if !root.renaming: VerticalLayout { alignment: center; Button { text: "Edit"; clicked => { root.rename-text = App.pd.name; root.renaming = true; } } }
+        if root.renaming: HorizontalLayout {
+            spacing: 6px; horizontal-stretch: 1; alignment: stretch;
+            VerticalLayout { alignment: center; horizontal-stretch: 1; LineEdit { text <=> root.rename-text; input-method-hints: Typing.name; placeholder-text: "blank: the name they go by"; accepted => { App.rename-contact(root.rename-text); root.renaming = false; root.done(); } } }
+            VerticalLayout { alignment: center; Button { text: "Save"; primary: true; clicked => { App.rename-contact(root.rename-text); root.renaming = false; root.done(); } } }
+            VerticalLayout { alignment: center; Button { text: "Cancel"; clicked => { root.renaming = false; root.done(); } } }
+        }
+    }
+    ContactCode { theirs: true; bare: true; side: root.phone ? 240px : 200px; }
+    Rectangle { height: 4px; }
+    DetailRow { label: "Key"; TextInput { text: App.pd.key; read-only: true; single-line: false; color: Palette.foreground; horizontal-stretch: 1; wrap: char-wrap; min-height: 22px; vertical-alignment: center; } }
+    DetailRow { label: "Status"; TextInput { text: App.pd.status; read-only: true; single-line: false; color: Palette.foreground; horizontal-stretch: 1; wrap: word-wrap; min-height: 22px; vertical-alignment: center; } }
+    ChoiceLine {
+        label: "Max bandwidth"; label-width: root.label-width; model: App.pd-limit-choices; current: App.pd.limit-index;
+        chosen(i) => { App.set-contact-limit(i); root.done(); }
+    }
+    ChoiceLine {
+        label: "Cover bandwidth"; label-width: root.label-width; model: App.pd-cover-choices; current: App.pd.cover-index;
+        chosen(i) => { App.set-contact-cover(i); root.done(); }
+    }
+    ChoiceLine { label: "Their calls"; label-width: root.label-width; model: Answering.choices; current: App.pd.answer-index; chosen(i) => { App.set-answer(i); root.done(); } }
+    if !root.phone: DetailRow {
+        label: "Auto allow control";
+        help: "Lets them see and use your screen as soon as they ask in a call: it's shared with them if it isn't already, with no Allow to press, so nobody need be at this end. For someone you trust to help when you can't see the screen. Take back control, or moving your own mouse, still works as ever.";
+        CheckBox { text: ""; checked: App.pd.control; toggled => { App.set-control(self.checked); root.done(); } }
+        Rectangle { horizontal-stretch: 1; }
+    }
+    DetailRow {
+        label: "Auto save files";
+        help: "Files they send are saved in this folder straight away, without asking. Off, you're asked each time.";
+        VerticalLayout { alignment: center; CheckBox { text: ""; checked: App.pd.saving; toggled => { App.auto-save(self.checked); root.done(); } } }
+        if App.pd.saving: TextInput { text: App.pd.receive; read-only: true; single-line: false; color: Palette.foreground; horizontal-stretch: 1; wrap: char-wrap; vertical-alignment: center; }
+        if App.pd.saving: Button { text: "Change…"; clicked => { App.save-folder(); root.done(); } }
+        if !App.pd.saving: Rectangle { horizontal-stretch: 1; }
+    }
+    ChoiceLine { label: "Message lifetime"; label-width: root.label-width; model: Answering.timers; current: App.pd.timer-index; chosen(i) => { App.set-timer(i); root.done(); } }
+    Rectangle { height: 4px; }
+    if !root.phone: HorizontalLayout {
+        spacing: 6px;
+        Button { text: "Chat"; clicked => { root.chat(); } }
+        WhyButton { text: "Audio Call"; why: App.call.call-why; clicked => { App.place-call(false); root.done(); } }
+        WhyButton { text: "Video Call"; why: App.call.video-why; clicked => { App.place-call(true); root.done(); } }
+        Button { text: "Send File"; clicked => { App.send-file(); root.done(); } }
+        Rectangle { horizontal-stretch: 1; }
+        Button { text: App.peer.asked ? "Cancel request…" : "Remove…"; clicked => { App.remove-peer(); root.done(); } }
+    }
+    if root.phone: GridLayout {
+        spacing: 6px;
+        Row {
+            Button { text: "Chat"; primary: true; clicked => { root.chat(); } }
+            Button { text: "Send File"; clicked => { App.send-file(); root.done(); } }
+        }
+        Row {
+            WhyButton { text: "Audio Call"; why: App.call.call-why; clicked => { App.place-call(false); root.done(); } }
+            WhyButton { text: "Video Call"; why: App.call.video-why; clicked => { App.place-call(true); root.done(); } }
+        }
+        Row {
+            Button { text: "Add people…"; clicked => { root.add-people(); } }
+            Button { text: App.peer.asked ? "Cancel request…" : "Remove…"; clicked => { App.remove-peer(); root.done(); } }
+        }
+    }
+    Rectangle { height: 4px; }
+    DetailRow { label: "Address in use"; TextInput { text: App.pd.in-use; read-only: true; single-line: false; color: Palette.foreground; horizontal-stretch: 1; wrap: word-wrap; min-height: 22px; vertical-alignment: center; } }
+    DetailRow {
+        label: "Set their address";
+        help: "Where to find them, if they've moved or you've a better address for them: an IP address or host name (a dynamic-DNS name, say, looked up at each try, so they're still found when the IP behind it changes), with :port if it isn't 1977; several are separated by commas. Or paste a swarm: code they've sent. Kept in place of what was there, on all your devices, and tried at once.";
+        AddressEditor {
+            current: App.pd.address; horizontal-stretch: 1;
+            help: "An IP address or host name, with :port if it isn't 1977; several separated by commas. Or paste a swarm: code they've sent.";
+            set(text) => { App.contact-address(text); root.done(); }
+        }
+    }
+    VerticalLayout {
+        spacing: 2px;
+        for f[i] in App.pd-addresses: FieldLine { label: f.label; value: f.value; label-width: root.label-width; padding-top: i > 0 && f.label != "" ? 6px : 0px; }
+    }
+}
+
+// One of your devices, chosen under You (App.dd), laid out as a contact's
+// details are: its name (Edit renames this one), the lines every device
+// has, what can be done with it, and where it is. Contacts never see it.
 export component DevicePanel inherits VerticalLayout {
-    in property <length> label-width: 100px;
-    property <string> new-name;
-    property <string> new-address;
+    in property <length> label-width: 150px;
+    property <bool> renaming;
+    property <string> rename-text;
+    property <string> shown-key: App.dd.key;
+    changed shown-key => { root.renaming = false; }
     // Something done: the keys back to the window.
     callback done();
     spacing: 8px; alignment: start;
-    Text { text: App.dd.name; font-weight: 700; }
-    FieldLine { label: "status"; value: App.dd.status; label-width: root.label-width; }
-    if App.dd.in-use != "": FieldLine { label: "in use"; value: App.dd.in-use; label-width: root.label-width; }
-    FieldLine { label: "added"; value: App.dd.added; label-width: root.label-width; }
-    if !App.dd.this: FieldLine { label: "address"; value: App.dd.typed != "" ? App.dd.typed : "none"; label-width: root.label-width; }
-    if App.dd.address != "": FieldLine { label: "last at"; value: App.dd.address; label-width: root.label-width; }
-    FieldLine { label: "key"; value: App.dd.key; label-width: root.label-width; }
-    if !App.dd.this: ChoiceLine { label: "its calls"; model: Answering.choices; current: App.dd.answer-index; label-width: root.label-width; chosen(i) => { App.set-answer(i); root.done(); } }
-    if !App.dd.this && !Look.phone: HorizontalLayout {
-        spacing: 8px; alignment: start;
-        CheckBox { text: "May control your screen without asking"; checked: App.dd.control; toggled => { App.set-control(self.checked); root.done(); } }
-        HelpLabel { label: ""; help: "Lets them see and use your screen as soon as they ask in a call: it's shared with them if it isn't already, with no Allow to press, so nobody need be at this end. For someone you trust to help when you can't see the screen. Take back control, or moving your own mouse, still works as ever."; }
+    HorizontalLayout {
+        spacing: 10px;
+        RingAvatar { pictured: false; letter: App.dd.letter; ring: App.dd.ring; width: 64px; }
+        if !root.renaming: VerticalLayout {
+            alignment: center; spacing: 2px; horizontal-stretch: 1;
+            Text { text: App.dd.name; color: Roles.colour(1); font-weight: 700; wrap: word-wrap; }
+        }
+        if !root.renaming && App.dd.this: VerticalLayout { alignment: center; Button { text: "Edit"; clicked => { root.rename-text = App.dd.name; root.renaming = true; } } }
+        if root.renaming: HorizontalLayout {
+            spacing: 6px; horizontal-stretch: 1; alignment: stretch;
+            VerticalLayout { alignment: center; horizontal-stretch: 1; LineEdit { text <=> root.rename-text; input-method-hints: Typing.name; placeholder-text: "this device's name"; accepted => { if (root.rename-text != "") { App.device-rename(root.rename-text); root.renaming = false; root.done(); } } } }
+            VerticalLayout { alignment: center; Button { text: "Save"; primary: true; enabled: root.rename-text != ""; clicked => { App.device-rename(root.rename-text); root.renaming = false; root.done(); } } }
+            VerticalLayout { alignment: center; Button { text: "Cancel"; clicked => { root.renaming = false; root.done(); } } }
+        }
     }
-    if App.dd.linked: HorizontalLayout {
-        spacing: 8px; alignment: start;
-        CheckBox { text: "Relays for your other devices"; checked: App.dd.relay; toggled => { App.device-relay(self.checked); root.done(); } }
-        HelpLabel { label: ""; help: "Passes connections on between your other devices and contacts who can't reach each other directly. It can't read what it passes on."; }
+    Rectangle { height: 4px; }
+    DetailRow { label: "Key"; label-width: root.label-width; TextInput { text: App.dd.key; read-only: true; single-line: false; color: Palette.foreground; horizontal-stretch: 1; wrap: char-wrap; min-height: 22px; vertical-alignment: center; } }
+    DetailRow { label: "Status"; label-width: root.label-width; TextInput { text: App.dd.status; read-only: true; single-line: false; color: Palette.foreground; horizontal-stretch: 1; wrap: word-wrap; min-height: 22px; vertical-alignment: center; } }
+    DetailRow { label: "Added"; label-width: root.label-width; TextInput { text: App.dd.added; read-only: true; single-line: false; color: Palette.foreground; horizontal-stretch: 1; wrap: word-wrap; min-height: 22px; vertical-alignment: center; } }
+    if App.dd.this: ChoiceLine {
+        label: "Max sending"; label-width: root.label-width; model: App.dd-limit-choices; current: App.dd.limit-index;
+        chosen(i) => { App.device-bandwidth-limit(i); root.done(); }
     }
-    if App.dd.this: HorizontalLayout {
-        spacing: 8px; alignment: start;
-        CheckBox { text: "Receive connections only"; checked: App.dd.receive-only; toggled => { App.device-receive-only(self.checked); root.done(); } }
-        HelpLabel { label: ""; help: "With its screen off, this device dials no one: your other devices and contacts connect to it, and it waits for them. With the screen on, or in a call, it dials as usual, so a contact behind a port forward is found directly. It saves a phone's battery when another of your devices can always reach it (over a VPN home, say). A computer, which has no screen to say so, never dials."; }
+    if App.dd.this: ChoiceLine {
+        label: "Max receiving"; label-width: root.label-width; model: App.dd-receive-choices; current: App.dd.receive-index;
+        chosen(i) => { App.device-receive-limit(i); root.done(); }
     }
-    if App.dd.this: LimitSetter {
-        label: "Bandwidth limit"; current: App.dd.bandwidth-limit;
-        help: "The most this device sends, all told, in bits a second: 2m is 2 Mbit/s, 500k is 500 kbit/s. It's a ceiling, not a rate: below it everything goes as it would, and nothing goes faster — calls, files, cover, and the connections' own traffic alike. Cover rates, yours and any a contact requires, are held under it, and call video fits itself in. Emptied, Set limit takes it away. For this device only: a phone on mobile data and a computer at home can each have their own.";
-        set(text) => { App.device-bandwidth-limit(text); }
+    if App.dd.this: DetailRow {
+        label: "Receive only"; label-width: root.label-width;
+        help: "With its screen off, this device dials no one: your other devices and contacts connect to it, and it waits for them. With the screen on, or in a call, it dials as usual, so a contact behind a port forward is found directly. It saves a phone's battery when another of your devices can always reach it (over a VPN home, say). A computer, which has no screen to say so, never dials.";
+        CheckBox { text: ""; accessible-label: "Receive connections only"; checked: App.dd.receive-only; toggled => { App.device-receive-only(self.checked); root.done(); } }
+        Rectangle { horizontal-stretch: 1; }
     }
-    if App.dd.this: LimitSetter {
-        label: "Receive limit"; current: App.dd.receive-limit;
-        help: "The most this device wants sent to it, in bits a second, such as 1m: every contact is asked to keep what they send under it. Their call video comes down to it within a second or two, even in a call; files are asked for no faster; cover they send you is held under it from their next connection (a call's carried on as it is). A request, honoured by Swarm: nothing at this end can stop a sender. Emptied, Set limit takes it away. For this device only.";
-        set(text) => { App.device-receive-limit(text); }
+    if !App.dd.this: ChoiceLine { label: "Its calls"; label-width: root.label-width; model: Answering.choices; current: App.dd.answer-index; chosen(i) => { App.set-answer(i); root.done(); } }
+    if !App.dd.this && !Look.phone: DetailRow {
+        label: "Auto allow control"; label-width: root.label-width;
+        help: "Lets it see and use your screen as soon as it asks in a call: it's shared if it isn't already, with no Allow to press, so nobody need be at this end. Take back control, or moving your own mouse, still works as ever.";
+        CheckBox { text: ""; accessible-label: "Auto allow control"; checked: App.dd.control; toggled => { App.set-control(self.checked); root.done(); } }
+        Rectangle { horizontal-stretch: 1; }
     }
-    if App.dd.this: HorizontalLayout {
-        spacing: 6px;
-        LineEdit { text <=> root.new-name; input-method-hints: Typing.name; placeholder-text: App.dd.name; horizontal-stretch: 1; accepted => { if (root.new-name != "") { App.device-rename(root.new-name); root.new-name = ""; root.done(); } } }
-        Button { text: "Rename"; enabled: root.new-name != ""; clicked => { App.device-rename(root.new-name); root.new-name = ""; root.done(); } }
+    if App.dd.linked: DetailRow {
+        label: "Relays for others"; label-width: root.label-width;
+        help: "Passes connections on between your other devices and contacts who can't reach each other directly. It can't read what it passes on.";
+        CheckBox { text: ""; accessible-label: "Relays for your other devices"; checked: App.dd.relay; toggled => { App.device-relay(self.checked); root.done(); } }
+        Rectangle { horizontal-stretch: 1; }
     }
-    if !App.dd.this: AddressSetter {
-        current: App.dd.typed; clearable: true;
-        help: "For when this device can't have heard where that one is now (both moved to a new network, say), or a host name for it, looked up at each try, so it's still found when the IP behind the name changes. An IP address or host name, with :port if it isn't 1977; several are separated by commas. Or paste that device's code, from under You on it. Tried at once, and with where it's been whenever it isn't connected; emptied, Set address clears it.";
-        set(text) => { App.device-address(text); root.done(); }
-    }
-    if !App.dd.this: CodeScanner { device: true; }
+    if !App.dd.this: Rectangle { height: 4px; }
     if !App.dd.this: HorizontalLayout {
         spacing: 6px;
-        WhyButton { text: "Call"; why: App.call.call-why; clicked => { App.place-call(false); root.done(); } }
-        WhyButton { text: "Video call"; why: App.call.video-why; clicked => { App.place-call(true); root.done(); } }
+        WhyButton { text: "Audio Call"; why: App.call.call-why; clicked => { App.place-call(false); root.done(); } }
+        WhyButton { text: "Video Call"; why: App.call.video-why; clicked => { App.place-call(true); root.done(); } }
         Rectangle { horizontal-stretch: 1; }
         Button { text: "Remove…"; clicked => { App.device-remove(); root.done(); } }
     }
+    if !App.dd.this: Rectangle { height: 4px; }
+    if !App.dd.this: DetailRow { label: "Address in use"; label-width: root.label-width; TextInput { text: App.dd.in-use; read-only: true; single-line: false; color: Palette.foreground; horizontal-stretch: 1; wrap: word-wrap; min-height: 22px; vertical-alignment: center; } }
+    if !App.dd.this: DetailRow {
+        label: "Set its address"; label-width: root.label-width;
+        help: "For when this device can't have heard where that one is now (both moved to a new network, say), or a host name for it, looked up at each try, so it's still found when the IP behind the name changes. An IP address or host name, with :port if it isn't 1977; several are separated by commas. Or paste that device's code, from under You on it. Tried at once, and with where it's been whenever it isn't connected; emptied, Set address clears it.";
+        AddressEditor {
+            current: App.dd.typed; horizontal-stretch: 1; clearable: true;
+            help: "An IP address or host name, with :port if it isn't 1977; several separated by commas. Or paste that device's code, from under You on it.";
+            set(text) => { App.device-address(text); root.done(); }
+        }
+    }
+    if !App.dd.this: DetailRow { label: ""; label-width: root.label-width; CodeScanner { device: true; horizontal-stretch: 1; } }
+    if !App.dd.this: FieldLine { label: "Previous addresses"; value: App.dd.address != "" ? App.dd.address : "none"; label-width: root.label-width; }
+    Rectangle { height: 4px; }
     Text { text: "Each of your devices has your name, contacts and chats, kept in step. Contacts see your name, never a device's."; color: Dim.text; wrap: word-wrap; }
 }
 
@@ -2260,7 +2408,7 @@ export component SettingsPage inherits VerticalLayout {
                 spacing: 10px;
                 SettingRow {
                     label: "Camera"; help: "For calls and the preview, from the next time it's turned on. The preview shows how you'll look (w opens it).";
-                    ComboBox { horizontal-stretch: 1; model: App.cameras; current-index: App.settings.camera-index; selected => { App.set-setting(Setting.camera, self.current-index); } }
+                    ComboBox { horizontal-stretch: 1; min-width: 80px; model: App.cameras; current-index: App.settings.camera-index; selected => { App.set-setting(Setting.camera, self.current-index); } }
                     Button { text: App.preview-shown ? "Close preview" : "Preview"; enabled: !App.call.video-shown; clicked => { App.preview(!App.preview-shown); root.done(); } }
                 }
                 if App.preview-shown && !App.me.avatar-taking: HorizontalLayout {

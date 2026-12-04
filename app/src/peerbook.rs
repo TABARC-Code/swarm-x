@@ -191,6 +191,34 @@ pub fn address_rows(node: &NodeHandle, row: &crate::sidebar::PeerRow, utc: bool)
     rows
 }
 
+/// Where a contact is, for their details: the connection in use, where
+/// they last said they are (and when), and where else they've been seen.
+pub struct AddressLists {
+    pub in_use: String,
+    pub available: Vec<String>,
+    pub previous: Vec<String>,
+}
+
+pub fn address_lists(node: &NodeHandle, row: &crate::sidebar::PeerRow, utc: bool) -> AddressLists {
+    const SEEN_SHOWN: usize = 4;
+    let in_use = node.connection_to(&row.public_key).map(|c| in_use_text(&c)).unwrap_or_else(|| "not connected".to_string());
+    let typed: Vec<String> = row.address.split(',').map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect();
+    let told = node.told_addresses(&row.public_key);
+    let mut available = Vec::new();
+    if let Some(told) = &told {
+        let now = crate::unix_now();
+        available.extend(told.addresses.iter().cloned());
+        available.push(format!("as they said {} ({} ago)", crate::time::moment(told.at, now, utc), crate::time::how_long(now.saturating_sub(told.at))));
+    }
+    let told_list = told.map(|t| t.addresses).unwrap_or_default();
+    let others: Vec<String> = node.learned_addresses(&row.public_key).into_iter().filter(|a| !typed.contains(a) && !told_list.contains(a)).collect();
+    let mut previous: Vec<String> = others.iter().take(SEEN_SHOWN).cloned().collect();
+    if others.len() > SEEN_SHOWN {
+        previous.push(format!("and {} more", others.len() - SEEN_SHOWN));
+    }
+    AddressLists { in_use, available, previous }
+}
+
 /// A connection as shown in a peer's details: this end, then theirs,
 /// the arrow from whichever dialled.
 pub fn in_use_text(in_use: &InUse) -> String {

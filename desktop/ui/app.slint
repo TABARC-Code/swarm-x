@@ -1,5 +1,5 @@
 import { Button, LineEdit, ListView, ScrollView, CheckBox, ComboBox, Palette, ProgressIndicator } from "std-widgets.slint";
-import { Row, ChatLine, Member, CallMember, CodeRead, PostItem, TransferItem, Hint, Detail, Roles, Dim, Tip, HelpLabel, SettingRow, Page, Panel, FieldLine, AddressSetter, Labelled, Tab, CallButton, WhyButton, ChatHeader, ChoiceLine, Answering, Picker, DevicePanel, DeviceCodeCard, CallStage, Avatar, RingAvatar, NoPicture, ContactCode, CodeScanner, Pictured, LevelBar, HintItem, Chat, TypingBox, PostList, Dialog, Tabs, App, FirstRunCard, LockedCard, UnlockCard, WordsCard, SettingsPage, YouEditor, BlockedKeys, TransferList, Asks, Pane, Panes, Setting, Answer, NearbyList, RequestAnswer, TransferAnswer, AvatarStep, SoundStep, NoteKind, RowKind, LineKind, TransferState, PeerState, Controlling, KeyCommand, Typing, HelpList, HelpPage, HelpPicture, QrBig, HelpRow, HelpBlock, HelpKind, FileColumns } from "parts.slint";
+import { Row, ChatLine, Member, CallMember, CodeRead, PostItem, TransferItem, Hint, Detail, Roles, Dim, Tip, HelpLabel, SettingRow, Page, Panel, FieldLine, AddressSetter, ContactDetails, Labelled, Tab, CallButton, WhyButton, ChatHeader, ChoiceLine, Answering, Picker, DevicePanel, DeviceCodeCard, CallStage, Avatar, RingAvatar, NoPicture, ContactCode, CodeScanner, Pictured, LevelBar, HintItem, Chat, TypingBox, PostList, Dialog, Tabs, App, FirstRunCard, LockedCard, UnlockCard, WordsCard, SettingsPage, YouEditor, BlockedKeys, TransferList, Asks, Pane, Panes, Setting, Answer, NearbyList, RequestAnswer, TransferAnswer, AvatarStep, SoundStep, NoteKind, RowKind, LineKind, TransferState, PeerState, Controlling, KeyCommand, Typing, HelpList, HelpPage, HelpPicture, QrBig, HelpRow, HelpBlock, HelpKind, FileColumns } from "parts.slint";
 export { PhoneWindow } from "phone.slint";
 export { App, Row, ChatLine, Member, CallMember, PostItem, TransferItem, Hint, Detail, Roles, Pane, Panes, Setting, Answer, RequestAnswer, TransferAnswer, AvatarStep, SoundStep, NoteKind, RowKind, LineKind, TransferState, PeerState, Controlling, KeyCommand, HelpRow, HelpBlock, HelpKind } from "parts.slint";
 
@@ -82,6 +82,8 @@ export component AppWindow inherits Window {
     property <string> post-draft;
     property <string> req-name;
     property <string> group-name;
+    // Counts e pressed on a contact: their name's Edit opened.
+    property <int> rename-asked;
     property <int> box-token;
     property <int> post-token;
     property <int> page-token;
@@ -203,7 +205,7 @@ export component AppWindow inherits Window {
         else if (c == KeyCommand.block-request) { App.request(RequestAnswer.block); }
         else if (c == KeyCommand.follow-form) { f-code = ""; f-address = ""; f-key = ""; peer-form = 3; }
         else if (c == KeyCommand.add-form) { open-peer-form(false); }
-        else if (c == KeyCommand.edit-form) { open-peer-form(true); }
+        else if (c == KeyCommand.edit-form && App.pd.shown) { rename-asked += 1; }
         else if (c == KeyCommand.remove-peer) { App.remove-peer(); }
         else if (c == KeyCommand.cycle-answer) { App.cycle-answer(); }
         else if (c == KeyCommand.remove-device) { App.device-remove(); }
@@ -719,45 +721,7 @@ export component AppWindow inherits Window {
                             title: App.pd.me ? "You" : App.dd.shown ? (App.dd.this ? "This device" : "Your device") : App.pd.request ? "Contact request" : "Contact";
                             Page { column: 100000px; centred: false; VerticalLayout {
                                 spacing: 8px; alignment: start;
-                                if App.pd.shown: HorizontalLayout {
-                                    spacing: 10px; alignment: start;
-                                    if App.pd.pictured: Avatar { source: App.pd-avatar; width: 64px; }
-                                    VerticalLayout {
-                                        alignment: center; spacing: 2px;
-                                        Text { text: App.pd.name; color: Roles.colour(1); font-weight: 700; }
-                                        if App.pd.says != "": Text { text: "“" + App.pd.says + "”"; color: Dim.text; font-italic: true; wrap: word-wrap; }
-                                    }
-                                }
-                                if App.pd.shown: Rectangle { height: 4px; }
-                                if App.pd.shown: FieldLine { label: "status"; value: App.pd.status; }
-                                if App.pd.shown: VerticalLayout {
-                                    spacing: 2px;
-                                    for f[i] in App.pd-places: FieldLine { label: f.label; value: f.value; padding-top: i > 0 && f.label != "" ? 6px : 0px; }
-                                }
-                                if App.pd.shown: AddressSetter { current: App.pd.address; help: "Where to find them, if they've moved or you've a better address for them: an IP address or host name (a dynamic-DNS name, say, looked up at each try, so they're still found when the IP behind it changes), with :port if it isn't 1977; several are separated by commas. Or paste a swarm: code they've sent. Kept in place of what was there, on all your devices, and tried at once."; set(text) => { App.contact-address(text); focus-keys(); } }
-                                if App.pd.shown: FieldLine { label: "key"; value: App.pd.key; }
-                                if App.pd.shown: FieldLine { label: "cover"; value: App.pd.cover; }
-                                if App.pd.shown: FieldLine { label: "their files"; value: App.pd.files; }
-                                if App.pd.shown: ChoiceLine { label: "their calls"; model: Answering.choices; current: App.pd.answer-index; chosen(i) => { App.set-answer(i); focus-keys(); } }
-                                if App.pd.shown: HorizontalLayout {
-                                    spacing: 8px; alignment: start;
-                                    CheckBox { text: "May control your screen without asking"; checked: App.pd.control; toggled => { App.set-control(self.checked); focus-keys(); } }
-                                    HelpLabel { label: ""; help: "Lets them see and use your screen as soon as they ask in a call: it's shared with them if it isn't already, with no Allow to press, so nobody need be at this end. For someone you trust to help when you can't see the screen. Take back control, or moving your own mouse, still works as ever."; }
-                                }
-                                if App.pd.shown: ChoiceLine { label: "messages"; model: Answering.timers; current: App.pd.timer-index; chosen(i) => { App.set-timer(i); focus-keys(); } }
-                                if App.pd.shown: Rectangle { height: 4px; }
-                                if App.pd.shown: HorizontalLayout {
-                                    spacing: 6px;
-                                    Button { text: "Chat"; clicked => { go(Pane.mine); } }
-                                    WhyButton { text: "Call"; why: App.call.call-why; clicked => { App.place-call(false); focus-keys(); } }
-                                    WhyButton { text: "Video call"; why: App.call.video-why; clicked => { App.place-call(true); focus-keys(); } }
-                                    Button { text: "Send a file"; clicked => { App.send-file(); focus-keys(); } }
-                                    Button { text: "Edit…"; clicked => { open-peer-form(true); } }
-                                    Rectangle { horizontal-stretch: 1; }
-                                    Button { text: App.peer.asked ? "Cancel request…" : "Delete…"; clicked => { App.remove-peer(); focus-keys(); } }
-                                }
-                                if App.pd.shown: Rectangle { height: 4px; }
-                                if App.pd.shown: ContactCode { theirs: true; }
+                                if App.pd.shown: ContactDetails { rename-asked: rename-asked; chat => { go(Pane.mine); } done => { focus-keys(); } }
                                 if App.dd.shown: DevicePanel { done => { focus-keys(); } }
                                 if App.pd.me && App.device-code != "": DeviceCodeCard { done => { focus-keys(); } }
                                 if App.pd.me && App.device-code != "": Rectangle { height: 4px; }

@@ -277,6 +277,94 @@ pub fn set_cover(node: &NodeHandle, name: &str, cover: &str) -> Note {
     }
 }
 
+/// The rates a contact's limit and cover are chosen from, in bits a
+/// second (with "no limit" or "off" before them).
+pub const RATE_CHOICES: [u64; 7] = [32_000, 64_000, 128_000, 512_000, 1_000_000, 2_000_000, 4_000_000];
+
+/// A rate as a choice shows it: 32kb/s, 1Mb/s.
+pub fn rate_choice_text(bits_per_second: u64) -> String {
+    if bits_per_second >= 1_000_000 && bits_per_second.is_multiple_of(1_000_000) {
+        format!("{}Mb/s", bits_per_second / 1_000_000)
+    } else if bits_per_second.is_multiple_of(1_000) {
+        format!("{}kb/s", bits_per_second / 1_000)
+    } else {
+        format!("{bits_per_second}b/s")
+    }
+}
+
+/// The choices for a rate (`none` first, then `RATE_CHOICES`, then
+/// `current` if it's none of those: set some other way), and which is
+/// `current`.
+pub fn rate_choices(none: &str, current: Option<u64>) -> (Vec<String>, usize) {
+    let mut choices: Vec<String> = std::iter::once(none.to_string()).chain(RATE_CHOICES.iter().map(|&r| rate_choice_text(r))).collect();
+    let at = match current {
+        None => 0,
+        Some(rate) => match RATE_CHOICES.iter().position(|&r| r == rate) {
+            Some(i) => i + 1,
+            None => {
+                choices.push(rate_choice_text(rate));
+                choices.len() - 1
+            }
+        },
+    };
+    (choices, at)
+}
+
+/// The rate choice `at` stands for, of those `rate_choices` gave with
+/// `current`: `Some(None)` for the first.
+pub fn rate_chosen(at: usize, current: Option<u64>) -> Option<Option<u64>> {
+    match at {
+        0 => Some(None),
+        i if i <= RATE_CHOICES.len() => Some(Some(RATE_CHOICES[i - 1])),
+        _ => current.filter(|r| !RATE_CHOICES.contains(r)).map(Some),
+    }
+}
+
+/// A contact's own limit, each way (`None`: none of their own).
+pub fn set_contact_limit(node: &NodeHandle, row: &PeerRow, limit: Option<u64>) -> Note {
+    if node.contact_limit(&row.public_key) == limit {
+        return Note::info("nothing changed");
+    }
+    match node.set_contact_limit(&row.public_key, limit) {
+        Ok(()) => match limit {
+            Some(limit) => Note::success(format!("{}: at most {} each way, from now on", row.label, rate_choice_text(limit))),
+            None => Note::info(format!("{}: no limit of their own", row.label)),
+        },
+        Err(e) => Note::error(format!("couldn't set that: {e:#}")),
+    }
+}
+
+/// A contact's cover rate, as chosen (`None`: off, or the default if
+/// there is one); required of them too if it was before.
+pub fn set_cover_rate(node: &NodeHandle, row: &PeerRow, rate: Option<u64>) -> Note {
+    if row.cover_bits_per_second == rate {
+        return Note::info("nothing changed");
+    }
+    match peerbook::set_cover(&node.paths().peers(), &row.handle, rate, row.cover_required, Some(node)) {
+        Ok(note) => Note::success(note),
+        Err(e) => Note::error(format!("the cover rate didn't save: {e:#}")),
+    }
+}
+
+/// What a contact is called here, alone: their address and key as they
+/// are. Blank, they're called what they call themselves again (see
+/// `peerbook::update`).
+pub fn rename_contact(node: &NodeHandle, row: &PeerRow, name: &str) -> Note {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let name = name.trim();
+    let path = node.paths().peers();
+    let Some(peer) = swarm_core::peers::load(&path).unwrap_or_default().into_iter().find(|p| p.public_key == row.public_key) else {
+        return Note::error(format!("{} isn't a contact any more", row.label));
+    };
+    if peer.name == name {
+        return Note::info(format!("they're called {name} already"));
+    }
+    match peerbook::update(&path, &row.handle, name, &peer.address, &STANDARD.encode(row.public_key), Some(node)) {
+        Ok(note) => Note::success(note),
+        Err(e) => Note::error(format!("{e:#}")),
+    }
+}
+
 /// Where files from this peer are saved (blank: asked each time).
 pub fn set_receive(row: &PeerRow, folder: &str) -> Note {
     match peerbook::set_receive(row, folder) {
@@ -547,5 +635,24 @@ pub fn set_status(node: &NodeHandle, says: &str) -> Note {
         Ok(()) if says.is_empty() => Note::success("your status is cleared"),
         Ok(()) => Note::success("your status is set — your contacts see it"),
         Err(e) => Note::error(format!("couldn't set your status: {e:#}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rate_is_chosen_from_the_list_or_kept_as_it_was_set() {
+        let (choices, at) = rate_choices("No limit", None);
+        assert_eq!(choices, ["No limit", "32kb/s", "64kb/s", "128kb/s", "512kb/s", "1Mb/s", "2Mb/s", "4Mb/s"]);
+        assert_eq!(at, 0);
+        assert_eq!(rate_choices("Off", Some(1_000_000)).1, 5);
+        let (choices, at) = rate_choices("Off", Some(256_000));
+        assert_eq!((choices.len(), choices[at].as_str()), (9, "256kb/s"), "one set some other way is shown, last");
+        assert_eq!(rate_chosen(0, Some(256_000)), Some(None));
+        assert_eq!(rate_chosen(3, None), Some(Some(128_000)));
+        assert_eq!(rate_chosen(8, Some(256_000)), Some(Some(256_000)));
+        assert_eq!(rate_chosen(8, None), None, "no such choice");
     }
 }

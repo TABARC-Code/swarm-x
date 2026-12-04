@@ -59,11 +59,18 @@ struct Key {
 }
 
 impl WinInjector {
+    /// No hooks yet: those wait for `start`, once control's allowed
+    /// (this may be only to see whether it could be).
     pub fn open() -> Result<WinInjector> {
-        let seen = Seen::default();
+        Ok(WinInjector { pressed: HashMap::new(), buttons: Vec::new(), seen: Seen::default(), hooks: None })
+    }
+
+    /// The hook thread, watching for your own mouse and keys: started,
+    /// and its hooks in, before this returns.
+    fn hook(&mut self) -> Result<()> {
         let id = Arc::new(AtomicU32::new(0));
         let (ready_tx, ready) = std::sync::mpsc::channel();
-        let (thread_seen, thread_id) = (seen.clone(), id.clone());
+        let (thread_seen, thread_id) = (self.seen.clone(), id.clone());
         let thread = std::thread::Builder::new().name("windows-control".into()).spawn(move || {
             // SAFETY: plain Win32 calls; the hooks are taken off before
             // the thread ends.
@@ -85,7 +92,8 @@ impl WinInjector {
             }
         })?;
         let _ = ready.recv();
-        Ok(WinInjector { pressed: HashMap::new(), buttons: Vec::new(), seen, hooks: Some((thread, id.load(Ordering::Relaxed))) })
+        self.hooks = Some((thread, id.load(Ordering::Relaxed)));
+        Ok(())
     }
 
     fn send(&self, inputs: Vec<INPUT>) -> Result<()> {
@@ -192,6 +200,15 @@ fn key_for(key: char) -> Key {
 }
 
 impl Injector for WinInjector {
+    fn start(&mut self) -> Option<String> {
+        if self.hooks.is_none() {
+            if let Err(e) = self.hook() {
+                eprintln!("{} couldn't watch for your own input: {e:#}", crate::unix_now());
+            }
+        }
+        None
+    }
+
     fn pointer(&mut self, x: f64, y: f64) -> Result<()> {
         let (x, y) = ((x * 65535.0).round() as i32, (y * 65535.0).round() as i32);
         self.send(vec![mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, x, y, 0)])
@@ -381,6 +398,9 @@ mod tests {
         };
         got();
         let mut injector = WinInjector::open().unwrap();
+        assert!(injector.hooks.is_none(), "hooked before control was allowed");
+        assert!(injector.start().is_none());
+        assert!(injector.hooks.is_some(), "not hooked once allowed");
 
         injector.pointer(0.5, 0.25).unwrap();
         got();

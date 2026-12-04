@@ -86,14 +86,17 @@ pub struct Snapshot {
     pub my_private: Vec<PostItem>,
     pub global_addresses: Vec<String>,
     pub local_addresses: Vec<String>,
-    /// They see you at: an IP others see this device's connections come
-    /// from (label), and who (value: "Rupert, Ann").
-    pub seen_at: Vec<Detail>,
     pub req: crate::RequestDetails,
     pub pd: crate::PeerDetails,
     pub pd_avatar: Avatar,
     /// Where they can be reached, one address a row (see `peerbook::address_rows`).
     pub pd_places: Vec<Detail>,
+    /// Where they're said to be and have been (see `peerbook::address_lists`).
+    pub pd_addresses: Vec<Detail>,
+    pub pd_limit_choices: Vec<String>,
+    pub pd_cover_choices: Vec<String>,
+    pub dd_limit_choices: Vec<String>,
+    pub dd_receive_choices: Vec<String>,
     pub blocked: Vec<Detail>,
     /// Who's on this network, while Add a contact is open (see
     /// `swarm_app::discovery`).
@@ -410,7 +413,6 @@ pub fn build(state: &mut State) -> Snapshot {
         detected_address: swarm_app::addrs::detected_address(),
         global_addresses: swarm_app::addrs::global_addresses().into_iter().map(|a| a.to_string()).collect(),
         local_addresses: swarm_app::addrs::local_addresses().into_iter().map(|a| a.to_string()).collect(),
-        seen_at: outside.iter().map(|(a, who)| Detail { label: a.to_string().into(), value: who.join(", ").into() }).collect(),
         ..Default::default()
     };
     let addrs = swarm_app::addrs::global_addresses().into_iter().chain(outside.iter().map(|(a, _)| *a)).chain(swarm_app::addrs::local_addresses());
@@ -639,13 +641,39 @@ pub fn build(state: &mut State) -> Snapshot {
             snap.pd.control = row.auto_control;
             snap.pd.timer_index = swarm_core::disappearing::CHOICES.iter().position(|c| *c == timer).unwrap_or(0) as i32;
             snap.pd.files = swarm_app::peerbook::receive_text(&row.folder, &row.public_key).into();
+            snap.pd.saving = swarm_core::settings::receive_to(&row.folder.settings(), &row.public_key).is_some();
+            let places = swarm_app::peerbook::address_lists(&node, row, utc);
+            snap.pd.in_use = places.in_use.into();
+            let mut addresses = Vec::new();
+            for (label, values) in [("Available addresses", places.available), ("Previous addresses", places.previous)] {
+                let values = if values.is_empty() { vec!["none".to_string()] } else { values };
+                for (i, value) in values.into_iter().enumerate() {
+                    addresses.push(Detail { label: if i == 0 { label.into() } else { Default::default() }, value: value.into() });
+                }
+            }
+            snap.pd_addresses = addresses;
+            let (choices, at) = swarm_app::actions::rate_choices("No limit", node.contact_limit(&row.public_key));
+            (snap.pd_limit_choices, snap.pd.limit_index) = (choices, at as i32);
+            let off = node.default_cover().map_or_else(|| "Off".to_string(), |rate| format!("Default ({})", swarm_app::actions::rate_choice_text(rate)));
+            let (choices, at) = swarm_app::actions::rate_choices(&off, row.cover_bits_per_second);
+            (snap.pd_cover_choices, snap.pd.cover_index) = (choices, at as i32);
+            snap.pd.letter = row.label.chars().next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default().into();
+            snap.pd.ring = if row.not_added || row.removed_us { 2 } else { i32::from(row.online) };
             snap.pd.receive = swarm_core::settings::receive_to(&row.folder.settings(), &row.public_key).map(|f| f.display().to_string()).unwrap_or_default().into();
         }
         Some(Entry::Device(d)) => {
             let now = swarm_app::unix_now();
+            let (limits, limit_at) = swarm_app::actions::rate_choices("No limit", node.bandwidth_limit());
+            let (receives, receive_at) = swarm_app::actions::rate_choices("No limit", node.receive_limit());
+            (snap.dd_limit_choices, snap.dd_receive_choices) = (limits, receives);
+            let label = swarm_app::devices::label(d);
             snap.dd = crate::DeviceDetails {
+                letter: label.chars().next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default().into(),
+                ring: i32::from(d.this || d.online || d.through.is_some()),
+                limit_index: limit_at as i32,
+                receive_index: receive_at as i32,
                 shown: true,
-                name: swarm_app::devices::label(d).into(),
+                name: label.into(),
                 status: swarm_app::devices::state(d).into(),
                 in_use: swarm_app::devices::in_use(&node, d).unwrap_or_default().into(),
                 added: swarm_app::devices::added(d, now).into(),
@@ -870,8 +898,12 @@ struct Shown {
     transfers: Option<Rc<VecModel<TransferItem>>>,
     global_addresses: Option<Rc<VecModel<SharedString>>>,
     local_addresses: Option<Rc<VecModel<SharedString>>>,
-    seen_at: Option<Rc<VecModel<Detail>>>,
     pd_places: Option<Rc<VecModel<Detail>>>,
+    pd_addresses: Option<Rc<VecModel<Detail>>>,
+    pd_limit_choices: Option<Rc<VecModel<SharedString>>>,
+    pd_cover_choices: Option<Rc<VecModel<SharedString>>>,
+    dd_limit_choices: Option<Rc<VecModel<SharedString>>>,
+    dd_receive_choices: Option<Rc<VecModel<SharedString>>>,
     blocked: Option<Rc<VecModel<Detail>>>,
     nearby: Option<Rc<VecModel<crate::NearbyRow>>>,
     row_pictures: Option<Rc<VecModel<Pictured>>>,
@@ -1024,15 +1056,27 @@ pub fn apply(app: &App, window: &slint::Window, snap: Snapshot) {
         if let Some(m) = update(&mut shown.local_addresses, snap.local_addresses.into_iter().map(SharedString::from).collect()) {
             app.set_local_addresses(m);
         }
-        if let Some(m) = update(&mut shown.seen_at, snap.seen_at) {
-            app.set_seen_at(m);
-        }
         let pictures = snap.row_avatars.iter().map(|avatar| Pictured { shown: avatar.is_some(), picture: avatar_image(avatar) }).collect();
         if let Some(m) = update(&mut shown.row_pictures, pictures) {
             app.set_row_pictures(m);
         }
         if let Some(m) = update(&mut shown.pd_places, snap.pd_places) {
             app.set_pd_places(m);
+        }
+        if let Some(m) = update(&mut shown.pd_addresses, snap.pd_addresses) {
+            app.set_pd_addresses(m);
+        }
+        if let Some(m) = update(&mut shown.pd_limit_choices, snap.pd_limit_choices.into_iter().map(SharedString::from).collect()) {
+            app.set_pd_limit_choices(m);
+        }
+        if let Some(m) = update(&mut shown.pd_cover_choices, snap.pd_cover_choices.into_iter().map(SharedString::from).collect()) {
+            app.set_pd_cover_choices(m);
+        }
+        if let Some(m) = update(&mut shown.dd_limit_choices, snap.dd_limit_choices.into_iter().map(SharedString::from).collect()) {
+            app.set_dd_limit_choices(m);
+        }
+        if let Some(m) = update(&mut shown.dd_receive_choices, snap.dd_receive_choices.into_iter().map(SharedString::from).collect()) {
+            app.set_dd_receive_choices(m);
         }
         if let Some(m) = update(&mut shown.blocked, snap.blocked) {
             app.set_blocked(m);

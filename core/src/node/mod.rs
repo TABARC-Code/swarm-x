@@ -527,6 +527,10 @@ pub(crate) struct Ctx {
     /// we send them is held under it (see `peer::Session`). Remembered for
     /// their next connection, whose cover has to be under it from the start.
     their_limits: Mutex<HashMap<[u8; 32], u64>>,
+    /// Counts changes to any contact's own limit (see
+    /// `settings::contact_limit`): each connection looks at its contact's
+    /// again when it moves.
+    contact_limits: watch::Sender<u64>,
     /// Set by `NodeHandle::shutdown`: the node-wide loops end, so nothing
     /// of a stopped node goes on writing to its files.
     stopped: AtomicBool,
@@ -745,6 +749,7 @@ fn new_ctx(identity: Arc<Identity>, device: Arc<Identity>, paths: Paths, log: Lo
         forgetting: Mutex::new(()),
         receive_limit: watch::channel(receive_limit).0,
         their_limits: Mutex::new(HashMap::new()),
+        contact_limits: watch::channel(0).0,
         stopped: AtomicBool::new(false),
         wiped: AtomicBool::new(false),
         call_media_at: Mutex::new(None),
@@ -1554,6 +1559,21 @@ impl NodeHandle {
     /// This device's receive limit, if it has one.
     pub fn receive_limit(&self) -> Option<u64> {
         *self.ctx.receive_limit.borrow()
+    }
+
+    /// Sets the most that goes between this device and a contact (their
+    /// root key), each way (`None`: no limit of their own), kept for next
+    /// time and in force at once: call video and files straight away,
+    /// cover from a new connection, and they're told to keep under it.
+    pub fn set_contact_limit(&self, key: &[u8; 32], limit: Option<u64>) -> Result<()> {
+        crate::settings::set_contact_limit(&self.ctx.paths.settings(), key, limit)?;
+        self.ctx.contact_limits.send_modify(|n| *n += 1);
+        Ok(())
+    }
+
+    /// A contact's own limit (see `set_contact_limit`), if they have one.
+    pub fn contact_limit(&self, key: &[u8; 32]) -> Option<u64> {
+        crate::settings::contact_limit(&self.ctx.paths.settings(), key)
     }
 
     /// Whether this device is set to receive connections only.

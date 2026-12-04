@@ -933,6 +933,17 @@ struct Session<'t> {
     my_profile: watch::Receiver<u64>,
     /// This device's receive limit, told to them whenever it changes.
     receive_limit: watch::Receiver<Option<u64>>,
+    /// Their own limit, each way (see `settings::contact_limit`), looked
+    /// at again whenever anyone's changes: told them as the most they may
+    /// send (with this device's receive limit, if that's lower), and held
+    /// to in what's sent them (with theirs).
+    limit: Option<u64>,
+    contact_limits: watch::Receiver<u64>,
+    /// The receive limit they last told us (see `on_receive_limit`).
+    they_ask: Option<u64>,
+    /// Under their own limit: when the next file chunk asked of us may go
+    /// (see `serve_chunk`).
+    serve_at: tokio::time::Instant,
     /// Messages sent on this connection and not yet acked, and ones
     /// waiting their turn to be sent.
     in_flight: std::collections::HashSet<outbox::MessageId>,
@@ -965,7 +976,11 @@ struct Session<'t> {
 
 impl<'t> Session<'t> {
     async fn start(t: &'t mut PeerTask, peer: Peer, mut conn: AuthenticatedConnection, dialed_by_us: bool, designated_dialer: bool) -> Session<'t> {
-        conn.their_receive_limit = t.ctx.their_limits.locked().get(&peer.public_key).copied();
+        let limit = crate::settings::contact_limit(&t.ctx.paths.settings(), &peer.public_key);
+        let mut contact_limits = t.ctx.contact_limits.subscribe();
+        contact_limits.borrow_and_update();
+        let they_ask = t.ctx.their_limits.locked().get(&peer.public_key).copied();
+        conn.their_receive_limit = lower(they_ask, limit);
         let cover_bits_per_second = peer.cover_bits_per_second.or(t.ctx.default_cover).map(|rate| cover_under(&conn, rate));
         let cover_ticker: Option<tokio::time::Interval> = cover_bits_per_second.map(|bps| {
             protocol::enable_cover(&mut conn, bps);
@@ -985,12 +1000,13 @@ impl<'t> Session<'t> {
         }
 
         t.ctx.connected(peer.public_key, conn.connection.clone());
-        let files = super::files::FileWork::new(t.ctx.clone(), t.device.unwrap_or(peer.public_key), peer.public_key, super::peerdevices::user_name(&t.shown()).to_string());
+        let mut files = super::files::FileWork::new(t.ctx.clone(), t.device.unwrap_or(peer.public_key), peer.public_key, super::peerdevices::user_name(&t.shown()).to_string());
+        files.limit = limit;
         let (device_updates, my_addresses, my_profile) = (t.ctx.device_updates.subscribe(), t.ctx.my_addresses.subscribe(), t.ctx.my_profile.subscribe());
 
         let my_requirement = if peer.cover_required { peer.cover_bits_per_second } else { None };
         let mut receive_limit = t.ctx.receive_limit.subscribe();
-        let mine = *receive_limit.borrow_and_update();
+        let mine = lower(*receive_limit.borrow_and_update(), limit);
         let _ = protocol::send_cover_hello(&mut conn, cover_bits_per_second, my_requirement, mine).await;
         let mut heartbeat = tokio::time::interval(protocol::HEARTBEAT_INTERVAL);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1013,6 +1029,10 @@ impl<'t> Session<'t> {
             my_addresses,
             my_profile,
             receive_limit,
+            limit,
+            contact_limits,
+            they_ask,
+            serve_at: tokio::time::Instant::now(),
             in_flight: std::collections::HashSet::new(),
             to_send: std::collections::VecDeque::new(),
             unsays_in_flight: std::collections::HashSet::new(),
@@ -1048,8 +1068,12 @@ impl<'t> Session<'t> {
                 Ok(()) = self.my_addresses.changed(), if self.settled => self.on_moved().await,
                 Ok(()) = self.my_profile.changed(), if self.settled => self.on_profile_changed().await,
                 Ok(()) = self.receive_limit.changed(), if self.settled => {
-                    let limit = *self.receive_limit.borrow_and_update();
-                    protocol::send_notice(&mut self.conn, protocol::Notice::ReceiveLimit { limit, in_call: self.told_in_call }).await.map_err(End::because)
+                    self.receive_limit.borrow_and_update();
+                    self.tell_limit().await
+                }
+                Ok(()) = self.contact_limits.changed(), if self.settled => {
+                    self.contact_limits.borrow_and_update();
+                    self.on_contact_limit().await
                 }
                 Ok(()) = self.device_updates.changed() => {
                     if self.settled {
@@ -1255,7 +1279,7 @@ impl<'t> Session<'t> {
             log!(t.ctx, "{}: another of their devices is taking the call over", t.shown());
             t.carry.hold(&mut self.call, &t.ctx, &t.name);
         }
-        if self.settled && self.t.ctx.receive_limit.borrow().is_some() {
+        if self.settled && (self.t.ctx.receive_limit.borrow().is_some() || self.limit.is_some()) {
             self.pump_files().await.map_err(|e| End::because(format!("file request failed: {e}")))?;
         }
         if !in_call && self.sending_rate.is_some_and(|rate| cover_under(&self.conn, rate) < rate) {
@@ -1267,8 +1291,7 @@ impl<'t> Session<'t> {
         }
         if self.settled && self.t.ctx.in_a_call() != self.told_in_call {
             self.told_in_call = !self.told_in_call;
-            let limit = *self.receive_limit.borrow();
-            protocol::send_notice(&mut self.conn, protocol::Notice::ReceiveLimit { limit, in_call: self.told_in_call }).await.map_err(End::because)?;
+            self.tell_limit().await?;
         }
         if self.settled && self.devices_checked.elapsed() >= DEVICES_TOLD_EVERY {
             self.tell_devices().await.map_err(End::because)?;
@@ -1557,7 +1580,7 @@ impl<'t> Session<'t> {
                 match super::proxyfile::serve(&self.t.ctx, self.files.peer(), transfer, offset, len, known) {
                     super::proxyfile::Serve::Here => {
                         let answer = self.files.serve(&transfer, offset, len);
-                        protocol::reply(&mut self.conn, id, answer).await
+                        self.serve_chunk(id, answer, len).await
                     }
                     super::proxyfile::Serve::Unanswered => Ok(()),
                     super::proxyfile::Serve::Asked(answer) => {
@@ -1689,11 +1712,60 @@ impl<'t> Session<'t> {
                 None => log!(self.t.ctx, "{}: no longer limits what's sent them", self.t.shown()),
             }
         }
-        self.conn.their_receive_limit = limit;
+        self.they_ask = limit;
+        self.conn.their_receive_limit = lower(limit, self.limit);
         match limit {
             Some(limit) => self.t.ctx.their_limits.locked().insert(key, limit),
             None => self.t.ctx.their_limits.locked().remove(&key),
         };
+    }
+
+    /// The most they may send us, told them: this device's receive limit,
+    /// or their own limit if that's lower.
+    async fn tell_limit(&mut self) -> Step {
+        let limit = lower(*self.receive_limit.borrow(), self.limit);
+        protocol::send_notice(&mut self.conn, protocol::Notice::ReceiveLimit { limit, in_call: self.told_in_call }).await.map_err(End::because)
+    }
+
+    /// Someone's own limit changed: if it's theirs, it's held to from now
+    /// (cover over it starts a new connection, in `on_housekeeping`) and
+    /// they're told.
+    async fn on_contact_limit(&mut self) -> Step {
+        let limit = crate::settings::contact_limit(&self.t.ctx.paths.settings(), &self.peer.public_key);
+        if limit == self.limit {
+            return Ok(());
+        }
+        match limit {
+            Some(limit) => log!(self.t.ctx, "{}: limited to {}bit/s each way", self.t.shown(), super::format_bitrate(limit)),
+            None => log!(self.t.ctx, "{}: no limit of their own", self.t.shown()),
+        }
+        self.limit = limit;
+        self.files.limit = limit;
+        self.conn.their_receive_limit = lower(self.they_ask, limit);
+        self.tell_limit().await
+    }
+
+    /// A file chunk they asked for: straight away, or under their own
+    /// limit, once the chunks before it have had their time — answered
+    /// later by way of `PeerRequest::Answer`, as one fetched from another
+    /// device is, so nothing else waits.
+    async fn serve_chunk(&mut self, id: protocol::RequestId, answer: protocol::Reply, len: u32) -> Result<()> {
+        let Some(limit) = self.limit else { return protocol::reply(&mut self.conn, id, answer).await };
+        let now = tokio::time::Instant::now();
+        let at = self.serve_at.max(now);
+        self.serve_at = at + Duration::from_secs_f64(len as f64 * 8.0 / limit as f64);
+        if at <= now {
+            return protocol::reply(&mut self.conn, id, answer).await;
+        }
+        let (ctx, name, conn) = (self.t.ctx.clone(), self.t.name.clone(), self.conn.connection.stable_id());
+        tokio::spawn(async move {
+            tokio::time::sleep_until(at).await;
+            let requests = ctx.peers.locked().get(&name).map(|e| e.requests.clone());
+            if let Some(requests) = requests {
+                let _ = requests.send(PeerRequest::Answer { conn, rid: id, reply: answer }).await;
+            }
+        });
+        Ok(())
     }
 
     /// Their cover: the rate they require of us, if more than ours.
@@ -1889,6 +1961,14 @@ impl<'t> Session<'t> {
 /// is the lesser tell.
 /// The cover sent on `conn` for `rate` asked: under the bandwidth limit
 /// (`protocol::covered_rate`) and nine tenths of their receive limit.
+/// The lower of two limits, either of which may be none.
+fn lower(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 fn cover_under(conn: &AuthenticatedConnection, rate: u64) -> u64 {
     let rate = protocol::covered_rate(rate);
     conn.their_receive_limit.map_or(rate, |limit| rate.min(limit / 10 * 9))

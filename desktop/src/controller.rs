@@ -175,11 +175,21 @@ pub enum Action {
     DeviceRelay(bool),
     /// This device dials no one (true), or dials again.
     DeviceReceiveOnly(bool),
-    DeviceBandwidthLimit(String),
-    DeviceReceiveLimit(String),
+    /// This device's limits, sending and receiving, as `rate_choices`
+    /// lists them.
+    DeviceBandwidthLimit(usize),
+    DeviceReceiveLimit(usize),
     /// Where to try the device chosen under You.
     DeviceAddress(String),
     ContactAddress(String),
+    /// The chosen contact's name here, alone.
+    RenameContact(String),
+    /// Their limit, as `actions::rate_choices` listed them.
+    SetContactLimit(usize),
+    /// Their cover rate, likewise.
+    SetContactCover(usize),
+    /// Their files saved without asking (asking for the folder), or not.
+    AutoSave(bool),
     /// Unblock the `n`th blocked key, as You lists them.
     Unblock(usize),
     /// Hand over a snapshot now (for `--snapshot`).
@@ -242,6 +252,8 @@ pub enum Browsing {
     Sound,
     /// The sound a call rings with.
     Ringtone,
+    /// The folder this contact's files are saved in without asking.
+    SaveFrom([u8; 32]),
 }
 
 /// What the system's file dialog was opened for (see `State::choose`),
@@ -1516,17 +1528,61 @@ impl State {
                 self.say(actions::receive_only(&node, yes));
                 self.refresh();
             }
-            Action::DeviceBandwidthLimit(text) => {
-                self.say(actions::bandwidth_limit(&node, &text));
+            Action::DeviceBandwidthLimit(at) => {
+                let current = node.bandwidth_limit();
+                if let Some(limit) = actions::rate_chosen(at, current).filter(|limit| *limit != current) {
+                    self.say(actions::bandwidth_limit(&node, &limit.map(swarm_core::node::format_bitrate).unwrap_or_default()));
+                }
                 self.refresh();
             }
-            Action::DeviceReceiveLimit(text) => {
-                self.say(actions::receive_limit(&node, &text));
+            Action::DeviceReceiveLimit(at) => {
+                let current = node.receive_limit();
+                if let Some(limit) = actions::rate_chosen(at, current).filter(|limit| *limit != current) {
+                    self.say(actions::receive_limit(&node, &limit.map(swarm_core::node::format_bitrate).unwrap_or_default()));
+                }
                 self.refresh();
             }
             Action::DeviceAddress(text) => {
                 if let Some(device) = self.selected_device() {
                     self.say(actions::set_device_address(&node, &device, &text));
+                    self.refresh();
+                }
+            }
+            Action::RenameContact(name) => {
+                if let Some(Entry::Peer(row)) = self.selected_entry().cloned() {
+                    self.say(actions::rename_contact(&node, &row, &name));
+                    self.refresh();
+                }
+            }
+            Action::SetContactLimit(at) => {
+                if let Some(Entry::Peer(row)) = self.selected_entry().cloned() {
+                    let current = node.contact_limit(&row.public_key);
+                    if let Some(limit) = actions::rate_chosen(at, current) {
+                        if limit != current {
+                            self.say(actions::set_contact_limit(&node, &row, limit));
+                        }
+                    }
+                    self.refresh();
+                }
+            }
+            Action::SetContactCover(at) => {
+                if let Some(Entry::Peer(row)) = self.selected_entry().cloned() {
+                    if let Some(rate) = actions::rate_chosen(at, row.cover_bits_per_second) {
+                        if rate != row.cover_bits_per_second {
+                            self.say(actions::set_cover_rate(&node, &row, rate));
+                        }
+                    }
+                    self.refresh();
+                }
+            }
+            Action::AutoSave(on) => {
+                if let Some(Entry::Peer(row)) = self.selected_entry().cloned() {
+                    if on {
+                        let start = swarm_core::settings::receive_to(&row.folder.settings(), &row.public_key).unwrap_or_else(swarm_app::paths::save_folder);
+                        self.choose(start, Browsing::SaveFrom(row.public_key));
+                    } else {
+                        self.say(actions::set_receive(&row, ""));
+                    }
                     self.refresh();
                 }
             }
@@ -1583,6 +1639,7 @@ impl State {
                 Browsing::Avatar => swarm_app::filedialog::choose_file("Choose your picture", &start, parent),
                 Browsing::Sound => swarm_app::filedialog::choose_file("Choose the sound a message makes", &start, parent),
                 Browsing::Ringtone => swarm_app::filedialog::choose_file("Choose the sound a call rings with", &start, parent),
+                Browsing::SaveFrom(_) => swarm_app::filedialog::choose_folder("Save their files in which folder?", &start, parent),
             };
             let _ = tx.send(Chosen { purpose, start, path });
         });
@@ -1600,7 +1657,12 @@ impl State {
             (Ok(Some(path)), Browsing::SendTo(peer)) => self.offer_file(peer, path),
             (Ok(Some(dir)), Browsing::SaveFor(id)) => self.save_in(id, dir),
             (Ok(None), Browsing::SaveFor(_)) => self.say(Note::info("not accepted yet — it's in Transfers")),
-            (Ok(None), Browsing::SendTo(_) | Browsing::Avatar | Browsing::Sound | Browsing::Ringtone) => {}
+            (Ok(None), Browsing::SendTo(_) | Browsing::Avatar | Browsing::Sound | Browsing::Ringtone | Browsing::SaveFrom(_)) => {}
+            (Err(why), Browsing::SaveFrom(_)) => self.say(Note::error(format!("no file dialog: {why:#}"))),
+            (Ok(Some(dir)), Browsing::SaveFrom(key)) => match self.sidebar.peer_by_key(&key).cloned() {
+                Some(row) => self.say(actions::set_receive(&row, &dir.to_string_lossy())),
+                None => self.say(Note::info("they're not a contact any more")),
+            },
             (Err(why), Browsing::Sound | Browsing::Ringtone) => self.say(Note::error(format!("no file dialog: {why:#}"))),
             (Ok(Some(path)), Browsing::Sound) => match tokio::task::block_in_place(|| swarm_app::sound::from_file(&path)) {
                 Ok(sound) => {
