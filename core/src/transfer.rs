@@ -381,7 +381,11 @@ pub fn sanitise_name(offered: &str) -> String {
         };
     }
     let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
-    const RESERVED: &[&str] = &["CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"];
+    const RESERVED: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+        "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "COM\u{b9}", "COM\u{b2}", "COM\u{b3}",
+        "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT\u{b9}", "LPT\u{b2}", "LPT\u{b3}",
+    ];
     if RESERVED.contains(&stem.as_str()) {
         name = format!("_{name}");
     }
@@ -663,6 +667,9 @@ mod tests {
         assert_eq!(sanitise_name(" .bashrc"), "bashrc");
         assert_eq!(sanitise_name(" . .profile"), "profile");
         assert_eq!(sanitise_name(".."), "file");
+        for device in ["CONIN$", "conout$.txt", "COM0", "LPT0.log", "COM\u{b9}", "lpt\u{b3}.dat"] {
+            assert_eq!(sanitise_name(device), format!("_{device}"));
+        }
         assert_eq!(sanitise_name("a\nb\tc.txt"), "a_b_c.txt");
         assert_eq!(sanitise_name("what?.txt"), "what_.txt");
         assert_eq!(sanitise_name("CON.txt"), "_CON.txt");
