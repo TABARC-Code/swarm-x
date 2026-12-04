@@ -163,6 +163,13 @@ impl Ctx {
         if !roster.is_member(&me) || !roster.is_member(&intro.from) || !roster.is_member(&intro.to) {
             return;
         }
+        if intro.from != me {
+            let held = self.intros.locked();
+            let held: Vec<&Intro> = held.values().filter(|i| i.live(now)).collect();
+            if !crate::groupintro::room_for(held.iter().copied(), &intro.from) {
+                return;
+            }
+        }
         if intro.to == me {
             let known = crate::peers::load(&self.paths.peers()).unwrap_or_default().iter().any(|p| p.public_key == intro.from);
             match intro.open(&self.identity) {

@@ -28,6 +28,19 @@ const SEAL_PATTERN: &str = "Noise_N_25519_ChaChaPoly_BLAKE2s";
 /// (seconds).
 pub const LASTS: u64 = 7 * 24 * 60 * 60;
 
+/// The most asks passed on at once from any one person (more than a
+/// group has members), and from everyone: each is held `LASTS`, and a
+/// member can sign any number.
+const MOST_FROM_ONE: usize = 128;
+const MOST_HELD: usize = 4096;
+
+/// Whether one more from `from` may be held beside `held`. A new one past
+/// the most is dropped, not swapped for an old one, which would then come
+/// round the group as new again.
+pub fn room_for<'a>(held: impl ExactSizeIterator<Item = &'a Intro>, from: &[u8; 32]) -> bool {
+    held.len() < MOST_HELD && held.filter(|i| i.from == *from).count() < MOST_FROM_ONE
+}
+
 /// The most bytes a sealed code may have: a name and some addresses.
 const MOST_SEALED: usize = 2048;
 
@@ -185,6 +198,16 @@ pub fn done(path: &Path, to: &[u8; 32], now: u64) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_member_cannot_fill_the_asks_held() {
+        let ask = |from: u8, n: u64| Intro { channel: ChannelId { name: "g".into(), owner: [0; 32] }, from: [from; 32], to: [9; 32], at: n, sealed: Vec::new(), signature: [0; 64] };
+        let mut held: Vec<Intro> = (0..MOST_FROM_ONE as u64).map(|n| ask(1, n)).collect();
+        assert!(!room_for(held.iter(), &[1; 32]));
+        assert!(room_for(held.iter(), &[2; 32]), "others still get through");
+        held.extend((held.len()..MOST_HELD).map(|n| ask((n % 200) as u8 + 3, n as u64)));
+        assert!(!room_for(held.iter(), &[2; 32]), "and there is an end to it altogether");
+    }
 
     #[test]
     fn only_the_one_asked_opens_it_and_anyone_can_check_who_asked() {
