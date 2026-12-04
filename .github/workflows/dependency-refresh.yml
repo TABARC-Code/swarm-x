@@ -2,10 +2,6 @@ name: Dependency refresh
 
 on:
   workflow_dispatch:
-  push:
-    branches: [security-hardening]
-    paths:
-      - '.github/workflows/dependency-refresh.yml'
 
 permissions:
   contents: read

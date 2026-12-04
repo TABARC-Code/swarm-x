@@ -89,6 +89,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Build prerequisites
+        # A stuck package mirror once sat here until the whole job ran out.
+        timeout-minutes: 15
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential pkg-config cmake nasm clang \
@@ -129,6 +131,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Build prerequisites
+        # A stuck package mirror once sat here until the whole job ran out.
+        timeout-minutes: 15
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential pkg-config cmake nasm clang libasound2-dev libopus-dev libfontconfig-dev libxkbcommon-dev libudev-dev libinput-dev libgbm-dev libdrm-dev libseat-dev libwayland-dev libpulse-dev libx11-dev libxcb1-dev libegl1-mesa-dev libgl1-mesa-dev
