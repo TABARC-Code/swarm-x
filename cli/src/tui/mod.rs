@@ -1442,6 +1442,22 @@ mod tests {
 
     use super::*;
 
+    /// Typing "a" into a message mustn't answer a call or hand over the
+    /// screen; Alt+a does.
+    #[test]
+    fn writing_a_message_does_not_answer_what_pops_up() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |code, with| KeyEvent::new(code, with);
+        let a = key(KeyCode::Char('a'), KeyModifiers::NONE);
+        assert!(keys::answers_a_prompt(false, &a));
+        assert!(!keys::answers_a_prompt(true, &a));
+        assert!(!keys::answers_a_prompt(true, &key(KeyCode::Char('A'), KeyModifiers::SHIFT)));
+        assert!(!keys::answers_a_prompt(true, &key(KeyCode::Enter, KeyModifiers::NONE)));
+        assert!(!keys::answers_a_prompt(true, &key(KeyCode::Enter, KeyModifiers::ALT)), "Alt+Enter is a new line");
+        assert!(!keys::answers_a_prompt(true, &key(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(keys::answers_a_prompt(true, &key(KeyCode::Char('a'), KeyModifiers::ALT)));
+    }
+
     /// A contact line typed into Add's address takes name, addresses and
     /// key, and goes on to the cover rate; a name typed first is kept.
     #[test]

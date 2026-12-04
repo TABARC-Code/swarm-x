@@ -37,7 +37,10 @@ impl App {
             self.input_back = 0;
         }
 
-        if let Some(prompt) = self.calls.incoming() {
+        // While you're writing, what you type stays yours: a call, a
+        // request or a file arriving takes only Alt with its letter.
+        let answers = answers_a_prompt(self.focus == Focus::Input, &key);
+        if let Some(prompt) = self.calls.incoming().filter(|_| answers) {
             let choices = ring_choices(prompt.video);
             let note = match key.code {
                 KeyCode::Left => {
@@ -62,7 +65,7 @@ impl App {
             return;
         }
 
-        if self.control().asking.is_some() {
+        if answers && self.control().asking.is_some() {
             let note = match key.code {
                 KeyCode::Char('a') | KeyCode::Char('A') => self.calls.answer_control(&self.node, &self.sidebar, true),
                 KeyCode::Char('r') | KeyCode::Char('R') | KeyCode::Esc => self.calls.answer_control(&self.node, &self.sidebar, false),
@@ -76,7 +79,7 @@ impl App {
             self.note(note);
             return;
         }
-        if let Some(prompt) = self.offer_prompt.take() {
+        if let Some(prompt) = self.offer_prompt.take_if(|_| answers) {
             let id = prompt.transfer.id;
             match key.code {
                 KeyCode::Char('a') | KeyCode::Char('A') => self.open_save_browser(id),
@@ -1102,6 +1105,13 @@ impl App {
             },
         }
     }
+}
+
+/// Whether `key` may answer what's popped up (a call, a request for
+/// control, a file). Not writing: yes. Writing: only Alt with a letter,
+/// so a message half typed can't say yes to anything.
+pub(super) fn answers_a_prompt(writing: bool, key: &KeyEvent) -> bool {
+    !writing || (key.modifiers.contains(KeyModifiers::ALT) && matches!(key.code, KeyCode::Char(_)))
 }
 
 /// A contact line typed into the peer form's address or key: its name

@@ -2018,6 +2018,9 @@ impl Calls {
             active.control.refuse(key);
             return Some(Note::info(format!("refused {name} control of your screen")));
         }
+        if active.control.to_allow() != Some(key) {
+            return Some(Note::warning(format!("{name} has only just asked: check it's who you mean, then allow again")));
+        }
         self.allow_control(node, sidebar, key, false)
     }
 

@@ -39,7 +39,7 @@ pub(super) fn ui(frame: &mut Frame, app: &App) {
     if let Some(prompt) = app.calls.incoming() {
         render_incoming_call(frame, main, prompt, app.ring_choice);
     } else if let Some(name) = &control.asking {
-        render_control_ask(frame, main, name, control.asking_screen);
+        render_control_ask(frame, main, name, control.asking_screen, app.focus == Focus::Input);
     } else if let Some(prompt) = &app.offer_prompt {
         render_offer_prompt(frame, main, app, prompt);
     } else if let Some((browser, purpose)) = &app.browser {
@@ -940,7 +940,7 @@ pub(super) fn render_offer_prompt(frame: &mut Frame, area: Rect, app: &App, prom
         Line::from(Span::styled(look::fit_middle(&prompt.transfer.name, room), Style::default().fg(look::accent()).add_modifier(Modifier::BOLD))),
         Line::from(Span::styled(format!("{}{estimate}", crate::browser::human_size(prompt.transfer.size)), Style::default().fg(look::dim()))),
         Line::from(""),
-        look::hints("Esc: later   a: accept   d: decline"),
+        look::hints(if app.focus == Focus::Input { "Alt+a: accept   Alt+d: decline" } else { "Esc: later   a: accept   d: decline" }),
         Line::from(""),
         Line::from(Span::styled("Only accept what you're expecting.", Style::default().fg(look::dim()))),
     ];
@@ -1073,20 +1073,23 @@ pub(super) fn render_preview(frame: &mut Frame, area: Rect, camera: &std::result
 /// The keys of what's waiting on an answer or being typed, for the line
 /// under the status line; nothing otherwise (the buttons have the rest).
 pub(super) fn prompt_keys(app: &App) -> Option<String> {
+    let writing = app.focus == Focus::Input;
     let text = if app.control().asking.is_some() {
-        "a: allow   r: refuse".to_string()
+        if writing { "Alt+a: allow   Alt+r: refuse".to_string() } else { "a: allow   r: refuse".to_string() }
     } else if app.removing.is_some() {
         "Esc: cancel   0-9: their number   Enter: remove".to_string()
     } else if app.focus == Focus::Input && app.device_input.is_some() {
         "Esc: cancel   Enter: go".to_string()
     } else if app.offer_prompt.is_some() {
-        "Esc: later   a: accept   d: decline".to_string()
+        if writing { "Alt+a: accept   Alt+d: decline".to_string() } else { "Esc: later   a: accept   d: decline".to_string() }
     } else if app.browser.is_some() {
         "Esc: cancel   Up/Down: move   Enter: open/choose   Backspace: up   /: filter   .: hidden   ~: home".to_string()
     } else if app.confirm_send.is_some() {
         "y: send   n: don't".to_string()
     } else if let Some(prompt) = app.calls.incoming() {
-        if prompt.video { "Left/Right: choose   Enter: that   a: video   s: audio   r: reject".to_string() } else { "Left/Right: choose   Enter: that   s: audio   r: reject".to_string() }
+        if writing {
+            if prompt.video { "Alt+a: video   Alt+s: audio   Alt+r: reject".to_string() } else { "Alt+s: audio   Alt+r: reject".to_string() }
+        } else if prompt.video { "Left/Right: choose   Enter: that   a: video   s: audio   r: reject".to_string() } else { "Left/Right: choose   Enter: that   s: audio   r: reject".to_string() }
     } else if app.calls.preview().is_some() && app.taking_picture {
         "Esc: not now   Enter: take it   m: colour mode".to_string()
     } else if app.calls.preview().is_some() {
@@ -1255,12 +1258,12 @@ pub(super) fn render_input(frame: &mut Frame, area: Rect, app: &App, title: &str
 
 /// Someone asking to control the screen, taking the main pane like an
 /// incoming call.
-pub(super) fn render_control_ask(frame: &mut Frame, area: Rect, name: &str, screen: bool) {
+pub(super) fn render_control_ask(frame: &mut Frame, area: Rect, name: &str, screen: bool, writing: bool) {
     let lines = vec![
         Line::from(Span::styled(if screen { format!("{name} asks to see and control your screen") } else { format!("{name} asks to control your screen") }, Style::default().add_modifier(Modifier::BOLD))),
         Line::from(Span::styled(if screen { "allowing shares your screen with them, and gives them your mouse and keyboard" } else { "your mouse and keyboard, as if they were sitting at it" }, Style::default().fg(look::dim()))),
         Line::from(""),
-        look::hints("a: allow   r: refuse"),
+        look::hints(if writing { "Alt+a: allow   Alt+r: refuse" } else { "a: allow   r: refuse" }),
         Line::from(""),
         Line::from(Span::styled("x takes it back. Using your own mouse pauses them.", Style::default().fg(look::dim()))),
     ];

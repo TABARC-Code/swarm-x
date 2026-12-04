@@ -45,6 +45,11 @@ pub const POINTER_EVERY: Duration = Duration::from_millis(15);
 /// a desktop's dialog may come first).
 pub const SCREEN_WAIT: Duration = Duration::from_secs(30);
 
+/// How long someone must have been first asking before Allow counts: a
+/// click or key already on its way was meant for something else (whoever
+/// was asking before them, often).
+pub const LOOK_AGAIN: Duration = Duration::from_millis(1500);
+
 /// Does things on this desktop's screen, as if done here.
 pub trait Injector: Send {
     /// The pointer to this point of the screen shared: 0.0 its left or
@@ -175,6 +180,8 @@ pub struct RemoteControl {
     opener: Opener,
     /// Sharing: who's asked, oldest first, and not been answered.
     asking: Vec<[u8; 32]>,
+    /// Sharing: since when the first of `asking` has been first.
+    head_since: Option<Instant>,
     /// Sharing: those of `asking` who asked while no screen was shared,
     /// so want to see it as well.
     wants_screen: HashSet<[u8; 32]>,
@@ -231,12 +238,30 @@ struct Pacer {
 
 impl RemoteControl {
     pub fn new(send: Sender, opener: Opener) -> RemoteControl {
-        RemoteControl { send, opener, asking: Vec::new(), wants_screen: HashSet::new(), controller: None, watching: None, held: HashSet::new(), screen_seen: false, allowed_at: None, pointer: Arc::new(Mutex::new(Pacer::default())) }
+        RemoteControl { send, opener, asking: Vec::new(), head_since: None, wants_screen: HashSet::new(), controller: None, watching: None, held: HashSet::new(), screen_seen: false, allowed_at: None, pointer: Arc::new(Mutex::new(Pacer::default())) }
     }
 
     /// Sharing: the first who's asked and not been answered.
     pub fn asking(&self) -> Option<[u8; 32]> {
         self.asking.first().copied()
+    }
+
+    /// Sharing: who an Allow pressed now is for: nobody, until whoever's
+    /// first asking has been so for `LOOK_AGAIN`.
+    pub fn to_allow(&self) -> Option<[u8; 32]> {
+        if self.head_since.is_some_and(|at| at.elapsed() < LOOK_AGAIN) {
+            return None;
+        }
+        self.asking()
+    }
+
+    /// `key` is no longer waiting for an answer.
+    fn no_longer_asking(&mut self, key: [u8; 32]) {
+        if self.asking() == Some(key) {
+            self.head_since = Some(Instant::now());
+        }
+        self.asking.retain(|k| *k != key);
+        self.wants_screen.remove(&key);
     }
 
     /// Sharing: whether `key` has asked and not been answered.
@@ -273,13 +298,24 @@ impl RemoteControl {
                     (self.send)(key, CallSignal::Control(Control::Allow));
                     return None;
                 }
+                if self.asking.contains(&key) {
+                    // Said already: only whether they want the screen
+                    // too may have changed.
+                    if sharing.is_none() {
+                        self.wants_screen.insert(key);
+                    } else {
+                        self.wants_screen.remove(&key);
+                    }
+                    return None;
+                }
                 if let Err(why) = (self.opener)() {
                     (self.send)(key, CallSignal::Control(Control::Refuse(format!("this desktop can't be controlled: {why}"))));
                     return Some(Note::info(format!("{name} asked to control your screen, but {why}")));
                 }
-                if !self.asking.contains(&key) {
-                    self.asking.push(key);
+                if self.asking.is_empty() {
+                    self.head_since = Some(Instant::now());
                 }
+                self.asking.push(key);
                 if sharing.is_none() {
                     self.wants_screen.insert(key);
                     return Some(Note::warning(format!("{name} asks to see and control your screen")));
@@ -288,8 +324,7 @@ impl RemoteControl {
                 Some(Note::warning(format!("{name} asks to control your screen")))
             }
             CallSignal::Control(Control::GiveBack) => {
-                self.asking.retain(|k| *k != key);
-                self.wants_screen.remove(&key);
+                self.no_longer_asking(key);
                 if self.controller.as_ref().is_some_and(|c| c.key == key) {
                     self.controller = None;
                     return Some(Note::info(format!("{name} has stopped controlling your screen")));
@@ -386,8 +421,7 @@ impl RemoteControl {
         if !self.asking.contains(&key) {
             return None;
         }
-        self.asking.retain(|k| *k != key);
-        self.wants_screen.remove(&key);
+        self.no_longer_asking(key);
         if !sharing {
             (self.send)(key, CallSignal::Control(Control::Refuse("the screen isn't being shared".to_string())));
             return None;
@@ -416,8 +450,7 @@ impl RemoteControl {
     /// Sharing: refuses the one who asked, saying why.
     pub fn refuse_because(&mut self, key: [u8; 32], why: &str) {
         if self.asking.contains(&key) {
-            self.asking.retain(|k| *k != key);
-            self.wants_screen.remove(&key);
+            self.no_longer_asking(key);
             (self.send)(key, CallSignal::Control(Control::Refuse(why.to_string())));
         }
     }
@@ -439,9 +472,13 @@ impl RemoteControl {
     /// asked to see it as well are still waiting for an answer.
     pub fn sharing_ended(&mut self) {
         self.stop();
+        let first = self.asking();
         let wants_screen = &self.wants_screen;
         let (waiting, refused): (Vec<_>, Vec<_>) = std::mem::take(&mut self.asking).into_iter().partition(|k| wants_screen.contains(k));
         self.asking = waiting;
+        if first.is_some() && self.asking() != first {
+            self.head_since = Some(Instant::now());
+        }
         for key in refused {
             (self.send)(key, CallSignal::Control(Control::Refuse("the screen isn't being shared any more".to_string())));
         }
@@ -449,8 +486,7 @@ impl RemoteControl {
 
     /// The link to `key` has gone: nothing more of theirs, either way.
     pub fn link_gone(&mut self, key: [u8; 32]) {
-        self.asking.retain(|k| *k != key);
-        self.wants_screen.remove(&key);
+        self.no_longer_asking(key);
         if self.controller.as_ref().is_some_and(|c| c.key == key) {
             self.controller = None;
         }
@@ -663,6 +699,10 @@ mod tests {
     }
 
     impl Lab {
+        /// As if whoever's first asking had been for long enough.
+        fn shown_a_while(&mut self) {
+            self.rc.head_since = Instant::now().checked_sub(LOOK_AGAIN);
+        }
         fn sent(&self) -> Vec<([u8; 32], CallSignal)> {
             std::mem::take(&mut self.sent.locked())
         }
@@ -712,6 +752,39 @@ mod tests {
         lab.input(ANN, Input::Text("Ann".into()));
         lab.input(BOB, Input::Text("Bob".into()));
         assert_eq!(lab.done(), vec!["text Bob"]);
+    }
+
+    #[test]
+    fn an_allow_meant_for_one_asker_does_not_land_on_the_next() {
+        let (mut lab, _) = lab(true);
+        lab.rc.on_signal(ANN, "Ann", ctl(Control::Ask), SCREEN);
+        lab.rc.on_signal(BOB, "Bob", ctl(Control::Ask), SCREEN);
+        assert_eq!(lab.rc.to_allow(), None, "not the moment it appears");
+        lab.shown_a_while();
+        assert_eq!(lab.rc.to_allow(), Some(ANN));
+        lab.rc.on_signal(ANN, "Ann", ctl(Control::GiveBack), SCREEN);
+        assert_eq!(lab.rc.asking(), Some(BOB));
+        assert_eq!(lab.rc.to_allow(), None, "Bob has only just moved up");
+        lab.shown_a_while();
+        assert_eq!(lab.rc.to_allow(), Some(BOB));
+    }
+
+    #[test]
+    fn nor_on_one_who_asks_just_as_the_first_goes() {
+        let (mut lab, _) = lab(true);
+        lab.rc.on_signal(ANN, "Ann", ctl(Control::Ask), SCREEN);
+        lab.rc.link_gone(ANN);
+        lab.rc.on_signal(BOB, "Bob", ctl(Control::Ask), SCREEN);
+        assert_eq!(lab.rc.to_allow(), None);
+    }
+
+    #[test]
+    fn asking_again_while_waiting_says_nothing_more() {
+        let (mut lab, _) = lab(true);
+        assert!(lab.rc.on_signal(ANN, "Ann", ctl(Control::Ask), SCREEN).is_some());
+        assert!(lab.rc.on_signal(ANN, "Ann", ctl(Control::Ask), SCREEN).is_none());
+        assert!(lab.rc.on_signal(ANN, "Ann", ctl(Control::Ask), None).is_none());
+        assert!(lab.rc.wants_screen(ANN), "but whether they want the screen too is kept up to date");
     }
 
     #[test]
