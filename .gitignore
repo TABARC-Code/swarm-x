@@ -9,3 +9,4 @@
 *.pcapng
 *.keystore
 .~lock.*
+sbom.json

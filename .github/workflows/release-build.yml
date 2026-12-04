@@ -1,0 +1,50 @@
+# Builds the Linux binary with its checksums and a list of everything in
+# it. Run by hand; publishes nothing and signs nothing.
+name: Release build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config cmake nasm clang \
+            libasound2-dev libopus-dev libfontconfig-dev libxkbcommon-dev libudev-dev \
+            libinput-dev libgbm-dev libdrm-dev libseat-dev libwayland-dev libpulse-dev \
+            libx11-dev libxcb1-dev libegl1-mesa-dev libgl1-mesa-dev
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+      - name: Build
+        run: |
+          . tools/remap.sh
+          cargo build --release --locked -p swarm-cli "$(remap_paths x86_64-unknown-linux-gnu)"
+      - name: List what's in it
+        run: |
+          cargo install cargo-cyclonedx --locked --version '=0.5.9'
+          cargo cyclonedx --manifest-path cli/Cargo.toml --format json --target x86_64-unknown-linux-gnu --override-filename sbom
+      - name: Gather and checksum
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/release"
+          cp target/release/swarm "$RUNNER_TEMP/release/swarm"
+          cp cli/sbom.json "$RUNNER_TEMP/release/swarm.cdx.json"
+          cp LICENCE "$RUNNER_TEMP/release/"
+          git rev-parse HEAD > "$RUNNER_TEMP/release/commit.txt"
+          (cd "$RUNNER_TEMP/release" && sha256sum * > SHA256SUMS)
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: swarm-linux-x86_64
+          path: ${{ runner.temp }}/release/
+          retention-days: 14
+          if-no-files-found: error
