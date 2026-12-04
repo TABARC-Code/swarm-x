@@ -349,6 +349,10 @@ pub async fn run(node: NodeHandle) {
 /// A packet heard: a query about this device answered (when
 /// discoverable, and not too often), an answer kept (when finding).
 fn on_packet(packet: &[u8], from: SocketAddr, said: &Option<Advert>, last_answer: &mut Option<Instant>) {
+    // The port is open to whatever reaches it: only this network's heard.
+    if !on_this_network(from.ip()) {
+        return;
+    }
     if let Some(questions) = mdns::questions(packet) {
         let Some(advert) = said else { return };
         if questions.iter().any(|q| advert.asked(q)) && last_answer.is_none_or(|at| at.elapsed() >= ANSWER_GAP) {
@@ -396,6 +400,15 @@ fn on_packet(packet: &[u8], from: SocketAddr, said: &Option<Advert>, last_answer
             continue;
         }
         s.heard.insert(entry, (heard.name, addresses, until));
+    }
+}
+
+/// Whether a packet's source is one a neighbour would send from: as
+/// `interfaces` picks them, or this host.
+fn on_this_network(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => crate::addrs::is_local_ipv4(a) || a.is_link_local() || a.is_loopback(),
+        IpAddr::V6(a) => a.is_unicast_link_local() || a.is_loopback(),
     }
 }
 
@@ -572,6 +585,10 @@ mod tests {
         }
         on_packet(&mdns::answer(&advert, 0), from, &None, &mut None);
         assert!(!shared().heard.contains_key(&([3; 32], "Ann (phone)".to_string())));
+        for off_link in ["203.0.113.5:5353", "[2001:db8::5]:5353"] {
+            on_packet(&mdns::answer(&advert, mdns::TTL), off_link.parse().unwrap(), &None, &mut None);
+            assert!(!shared().heard.contains_key(&([3; 32], "Ann (phone)".to_string())), "{off_link} isn't on this network");
+        }
         browse(false);
         assert!(shared().heard.is_empty(), "forgotten once the form closes");
         on_packet(&mdns::answer(&advert, mdns::TTL), from, &None, &mut None);
