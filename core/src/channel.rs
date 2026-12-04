@@ -696,9 +696,38 @@ fn note_timers_seen(base: &Path, channel: &ChannelId, events: &[RosterEvent]) ->
     Ok(())
 }
 
-/// Merges fetched roster entries in, keeping only ones that verify and
-/// aren't already stored (by `event_id`). Returns the ones that were new
-/// here — what's worth passing on.
+/// The most roster entries kept that one key signed, and the most kept
+/// from everyone but the group's maker — far beyond an honest group,
+/// and `work_out` costs the square of how many there are.
+const MOST_ENTRIES_BY_ONE: usize = 1_000;
+const MOST_ENTRIES_BY_OTHERS: usize = 5_000;
+
+/// Everyone who might ever have been in `channel`, going by `events`:
+/// its maker, and whoever one of those put in. Wider than who `replay`
+/// would count (it ignores order), so it never turns away an entry that
+/// could come to count — only ones signed by someone with no way in.
+fn could_be_members<'a>(channel: &ChannelId, events: impl Iterator<Item = &'a RosterEvent>) -> HashSet<[u8; 32]> {
+    let joins: Vec<&RosterEvent> = events.filter(|e| e.action == RosterAction::Joined).collect();
+    let mut keys = HashSet::from([channel.owner]);
+    loop {
+        let before = keys.len();
+        for e in &joins {
+            if keys.contains(&e.by) {
+                keys.insert(e.subject);
+            }
+        }
+        if keys.len() == before {
+            return keys;
+        }
+    }
+}
+
+/// Merges fetched roster entries in, keeping only ones that verify,
+/// aren't already stored (by `event_id`), and are signed by someone who
+/// could have been in the group, within the limits above. A group with
+/// nothing stored yet takes whoever signed: the first thing to arrive is
+/// the entry adding this user, and the rest is fetched after. Returns
+/// the ones that were new here — what's worth passing on.
 pub fn merge_roster(base: &Path, channel: &ChannelId, fetched: &[RosterEvent]) -> std::io::Result<Vec<RosterEvent>> {
     let dir = channel_dir(base, channel)?;
     let path = dir.join("roster");
@@ -706,11 +735,27 @@ pub fn merge_roster(base: &Path, channel: &ChannelId, fetched: &[RosterEvent]) -
     let mut all = if path.exists() { load_roster(base, channel)? } else { Vec::new() };
     let mut known: HashSet<EventId> = all.iter().map(|e| event_id(channel, e)).collect();
     let mut new = Vec::new();
+    let fetched: Vec<&RosterEvent> = fetched.iter().filter(|e| verify_roster_event(channel, e)).collect();
+    let signers = (!all.is_empty()).then(|| could_be_members(channel, all.iter().chain(fetched.iter().copied())));
+    let mut by_one: HashMap<[u8; 32], usize> = HashMap::new();
+    for event in &all {
+        *by_one.entry(event.by).or_default() += 1;
+    }
+    let mut by_others = all.iter().filter(|e| e.by != channel.owner).count();
     for event in fetched {
-        if verify_roster_event(channel, event) && known.insert(event_id(channel, event)) {
-            all.push(event.clone());
-            new.push(event.clone());
+        let theirs = event.by != channel.owner;
+        let had = by_one.get(&event.by).copied().unwrap_or(0);
+        if signers.as_ref().is_some_and(|s| !s.contains(&event.by))
+            || had >= MOST_ENTRIES_BY_ONE
+            || (theirs && by_others >= MOST_ENTRIES_BY_OTHERS)
+            || !known.insert(event_id(channel, event))
+        {
+            continue;
         }
+        by_one.insert(event.by, had + 1);
+        by_others += usize::from(theirs);
+        all.push(event.clone());
+        new.push(event.clone());
     }
     if !new.is_empty() || !path.exists() {
         fs::create_dir_all(&dir)?;
@@ -987,6 +1032,44 @@ mod tests {
 
     fn is_member(roster: &Roster, who: &Identity) -> bool {
         roster.is_member(&who.public_key_bytes())
+    }
+
+    #[test]
+    fn someone_never_in_a_group_cant_fill_its_roster() {
+        let dir = scratch_dir("outsider-fill");
+        let (ann, bob, eve) = (Identity::generate(), Identity::generate(), Identity::generate());
+        let (channel, first) = group(&ann);
+        merge_roster(&dir, &channel, std::slice::from_ref(&first)).unwrap();
+        let junk: Vec<RosterEvent> = (0..20).map(|i| redate(&channel, &eve, ev(&channel, &eve, &[&first], &eve, RosterAction::Left), i)).collect();
+        assert!(merge_roster(&dir, &channel, &junk).unwrap().is_empty(), "nothing to keep or pass on");
+        let own_way_in = ev(&channel, &eve, &[&first], &eve, RosterAction::Joined);
+        assert!(merge_roster(&dir, &channel, &[own_way_in]).unwrap().is_empty());
+        assert_eq!(load_roster(&dir, &channel).unwrap().len(), 1);
+
+        // Someone added in the same batch is taken, whatever the order.
+        let carol = Identity::generate();
+        let bob_in = ev(&channel, &ann, &[&first], &bob, RosterAction::Joined);
+        let carol_in = ev(&channel, &bob, &[&bob_in], &carol, RosterAction::Joined);
+        let carol_out = ev(&channel, &carol, &[&carol_in], &carol, RosterAction::Left);
+        assert_eq!(merge_roster(&dir, &channel, &[carol_out, carol_in, bob_in]).unwrap().len(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nor_can_one_member() {
+        let dir = scratch_dir("member-fill");
+        let (ann, bob) = (Identity::generate(), Identity::generate());
+        let (channel, first) = group(&ann);
+        let bob_in = ev(&channel, &ann, &[&first], &bob, RosterAction::Joined);
+        merge_roster(&dir, &channel, &[first, bob_in.clone()]).unwrap();
+        let many: Vec<RosterEvent> = (0..MOST_ENTRIES_BY_ONE as u64 + 50)
+            .map(|i| redate(&channel, &bob, ev(&channel, &bob, &[&bob_in], &bob, RosterAction::Left), i))
+            .collect();
+        assert_eq!(merge_roster(&dir, &channel, &many).unwrap().len(), MOST_ENTRIES_BY_ONE);
+        // The maker can still change things.
+        let named = ev(&channel, &ann, &[&bob_in], &ann, RosterAction::Named { text: "still ours".into() });
+        assert_eq!(merge_roster(&dir, &channel, &[named]).unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
