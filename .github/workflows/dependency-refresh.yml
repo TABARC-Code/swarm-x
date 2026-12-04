@@ -57,6 +57,6 @@ jobs:
           set -uo pipefail
           cargo +stable install cargo-audit --locked --version '=0.22.2' || exit 1
           status=0
-          cargo +stable audit --file "$GITHUB_WORKSPACE/Cargo.lock" || status=1
-          cargo +stable audit --file "$GITHUB_WORKSPACE/fuzz/Cargo.lock" || status=1
+          cargo +stable audit --ignore RUSTSEC-2026-0620 --file "$GITHUB_WORKSPACE/Cargo.lock" || status=1
+          cargo +stable audit --ignore RUSTSEC-2026-0620 --file "$GITHUB_WORKSPACE/fuzz/Cargo.lock" || status=1
           exit "$status"

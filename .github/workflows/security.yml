@@ -35,7 +35,8 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           cargo +stable install cargo-audit --locked --version '=0.22.2'
-          cargo +stable audit --file "$GITHUB_WORKSPACE/${{ matrix.lockfile }}"
+          # Mitigated, not fixed: the serial backend is forced and core/build.rs fails the build otherwise.
+          cargo +stable audit --ignore RUSTSEC-2026-0620 --file "$GITHUB_WORKSPACE/${{ matrix.lockfile }}"
 
   secrets:
     runs-on: ubuntu-24.04
