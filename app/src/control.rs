@@ -24,6 +24,7 @@ const FIELD_BYTES: usize = 64 * 1024;
 const AVATAR_FIELD_BYTES: usize = swarm_core::profile::MAX_AVATAR_BYTES.div_ceil(3) * 4 + 2;
 const REQUEST_TIME: Duration = Duration::from_secs(10);
 const WRITE_TIME: Duration = Duration::from_secs(10);
+const ANSWER_TIME: Duration = Duration::from_secs(5 * 60);
 
 // A line must end with a newline, including when the client closes its
 // end of the connection. The limit includes the line ending.
@@ -388,12 +389,33 @@ pub async fn wait_for_unlock(identity_path: PathBuf) -> Result<swarm_core::ident
 /// Asks the running node over the control socket, waiting for its
 /// one-line answer: for commands with no runtime of their own.
 pub fn ask_blocking(request: &str) -> Result<String> {
-    use std::io::{BufRead, BufReader as StdBufReader};
     let mut stream = ipc::connect_blocking(&control_dir())?;
     stream.write_all(request.as_bytes())?;
-    let mut answer = String::new();
-    StdBufReader::new(stream).read_line(&mut answer)?;
-    Ok(answer)
+    first_line_within(stream, answer_time(request))
+}
+
+/// How long a command waits for the running node. No limit on
+/// `OFFER_FILE`, which has the whole file to read first.
+fn answer_time(request: &str) -> Option<Duration> {
+    (!request.starts_with("OFFER_FILE\n")).then_some(ANSWER_TIME)
+}
+
+/// The first line from `stream`, no longer than any answer is, and no
+/// later than `limit`. Read on a thread of its own: a named pipe opened
+/// as a file has no timeout to set.
+fn first_line_within<R: std::io::Read + Send + 'static>(stream: R, limit: Option<Duration>) -> Result<String> {
+    let (answered, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut line = String::new();
+        let read = std::io::BufReader::new(stream.take(ipc::MOST_ANSWER_BYTES)).read_line(&mut line);
+        let _ = answered.send(read.map(|_| line));
+    });
+    let read = match limit {
+        Some(limit) => answer.recv_timeout(limit).map_err(|_| anyhow::anyhow!("no answer from the running Swarm"))?,
+        None => answer.recv()?,
+    };
+    Ok(read?)
 }
 
 /// Asks the running node (if there is one) over the control socket.
@@ -401,7 +423,10 @@ pub fn ask_blocking(request: &str) -> Result<String> {
 pub async fn ask_node(request: &str) -> Option<String> {
     let mut stream = ipc::connect(&control_dir()).await.ok()?;
     stream.write_all(request.as_bytes()).await.ok()?;
-    ipc::read_answer(stream).await
+    match answer_time(request) {
+        Some(limit) => tokio::time::timeout(limit, ipc::read_answer(stream)).await.ok()?,
+        None => ipc::read_answer(stream).await,
+    }
 }
 
 /// Whether a node is running on this device (its control socket answers).
@@ -458,19 +483,32 @@ pub fn control_dir() -> PathBuf {
 /// listener sharing this socket file is a separate process or
 /// (interactive mode) this same one.
 pub fn notify(request: &str) {
-    use std::io::{BufRead, BufReader as StdBufReader};
-
     let Ok(mut stream) = ipc::connect_blocking(&control_dir()) else { return };
     if stream.write_all(request.as_bytes()).is_err() {
         return;
     }
-    let mut response = String::new();
-    let _ = StdBufReader::new(stream).read_line(&mut response);
+    let _ = first_line_within(stream, Some(REQUEST_TIME));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_node_that_never_answers_is_given_up_on() {
+        struct Never(std::sync::mpsc::Receiver<()>);
+        impl std::io::Read for Never {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                let _ = self.0.recv();
+                Ok(0)
+            }
+        }
+        let (_held, wait) = std::sync::mpsc::channel();
+        assert!(first_line_within(Never(wait), Some(Duration::from_millis(50))).is_err());
+        assert_eq!(first_line_within(&b"OK\nmore\n"[..], None).unwrap(), "OK\n");
+        assert!(answer_time("OFFER_FILE\nbob\n/x\n").is_none() && answer_time("SEND\nbob\nhi\n").is_some());
+    }
+
     /// A node of its own, its control socket served from its folder.
     async fn serving(label: &str) -> (NodeHandle, PathBuf) {
         let dir = std::env::temp_dir().join(format!("swc-{label}-{}", std::process::id()));

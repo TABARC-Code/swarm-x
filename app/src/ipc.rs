@@ -99,21 +99,59 @@ mod imp {
         Ok(Listener { socket, _lock: lock })
     }
 
+    /// The kernel's word for who's at the other end, on top of the
+    /// folder's permissions: nothing's said to, or taken from, anyone
+    /// else's process.
+    fn same_user(uid: libc::uid_t) -> io::Result<()> {
+        if uid == unsafe { libc::geteuid() } {
+            Ok(())
+        } else {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "the control socket's other end is another user's"))
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn peer_uid(stream: &std::os::unix::net::UnixStream) -> io::Result<libc::uid_t> {
+        use std::os::fd::AsRawFd;
+        let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // Safe: an open socket, and a ucred of the length given.
+        let got = unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut cred).cast(), &mut len) };
+        if got != 0 { Err(io::Error::last_os_error()) } else { Ok(cred.uid) }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn peer_uid(stream: &std::os::unix::net::UnixStream) -> io::Result<libc::uid_t> {
+        use std::os::fd::AsRawFd;
+        let (mut uid, mut gid) = (0, 0);
+        // Safe: an open socket, and somewhere to put its answer.
+        if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0 { Err(io::Error::last_os_error()) } else { Ok(uid) }
+    }
+
     impl Listener {
         pub async fn accept(&mut self) -> io::Result<ServerStream> {
-            self.socket.accept().await.map(|(stream, _)| stream)
+            loop {
+                let (stream, _) = self.socket.accept().await?;
+                if stream.peer_cred().and_then(|c| same_user(c.uid())).is_ok() {
+                    return Ok(stream);
+                }
+            }
         }
     }
 
     pub async fn connect(dir: &Path) -> io::Result<ClientStream> {
         private_dir(dir)?;
-        UnixStream::connect(dir.join("control.sock")).await
+        let stream = UnixStream::connect(dir.join("control.sock")).await?;
+        same_user(stream.peer_cred()?.uid())?;
+        Ok(stream)
     }
 
     /// A blocking connection, for the commands that don't run tokio.
     pub fn connect_blocking(dir: &Path) -> io::Result<std::os::unix::net::UnixStream> {
         private_dir(dir)?;
-        std::os::unix::net::UnixStream::connect(dir.join("control.sock"))
+        let stream = std::os::unix::net::UnixStream::connect(dir.join("control.sock"))?;
+        same_user(peer_uid(&stream)?)?;
+        Ok(stream)
     }
 
     pub fn describe(dir: &Path) -> String {
@@ -124,6 +162,19 @@ mod imp {
     /// the socket delivers what's been written, then end-of-file.
     pub async fn finish(_stream: ServerStream, _deadline: tokio::time::Instant) -> io::Result<()> {
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn only_this_user_is_the_same_user() {
+            let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+            let uid = peer_uid(&a).unwrap();
+            assert!(same_user(uid).is_ok());
+            assert_eq!(same_user(uid.wrapping_add(1)).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        }
     }
 }
 
@@ -332,8 +383,17 @@ pub use imp::*;
 /// reads as an error rather than end-of-file, so an error after the
 /// answer counts as its end.
 pub async fn read_answer<R: tokio::io::AsyncRead + Unpin>(stream: R) -> Option<String> {
-    use tokio::io::AsyncBufReadExt;
-    let mut reader = tokio::io::BufReader::new(stream);
+    read_answer_up_to(stream, MOST_ANSWER_BYTES).await
+}
+
+/// The longest answer taken. The longest there is, a contact's posts,
+/// comes to some 11 MiB at most.
+pub const MOST_ANSWER_BYTES: u64 = 64 * 1024 * 1024;
+
+/// `read_answer`, giving up on one longer than `most`.
+async fn read_answer_up_to<R: tokio::io::AsyncRead + Unpin>(stream: R, most: u64) -> Option<String> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+    let mut reader = tokio::io::BufReader::new(stream.take(most + 1));
     let mut answer = String::new();
     loop {
         let mut line = String::new();
@@ -344,12 +404,22 @@ pub async fn read_answer<R: tokio::io::AsyncRead + Unpin>(stream: R) -> Option<S
             Err(_) => return None,
         }
     }
+    if answer.len() as u64 > most {
+        return None;
+    }
     Some(answer)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_answer_too_long_is_not_taken() {
+        assert_eq!(read_answer_up_to(&b"OK\n12345\n"[..], 9).await.as_deref(), Some("OK\n12345\n"));
+        assert_eq!(read_answer_up_to(&b"OK\n123456\n"[..], 9).await, None);
+        assert_eq!(read_answer_up_to(&b"OK no newline and far too long"[..], 9).await, None);
+    }
 
     #[cfg(unix)]
     #[tokio::test]
