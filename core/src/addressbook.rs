@@ -95,6 +95,12 @@ pub fn told(dir: &Path, key: &[u8; 32]) -> Option<Told> {
     parse_told(crate::store::read(crate::peerstore::file_for(dir, key)).ok()?.lines().next()?)
 }
 
+/// Those of `list` that are addresses, as they're kept; at most
+/// `MAX_PER_PEER`.
+pub fn only_addresses(list: &[String]) -> Vec<String> {
+    list.iter().filter_map(|a| checked(a)).take(MAX_PER_PEER).collect()
+}
+
 /// `key` saying it's at `list` now (at `at`): kept as what it last said,
 /// and each address seen (see `see`). Whether that's different from what
 /// it said before — it's moved, or it's the first time.
@@ -166,6 +172,14 @@ pub fn dialable(addresses: &[String], scopes: &[u32]) -> Vec<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_isnt_an_address_is_dropped_before_anyone_reads_it() {
+        let said = ["192.0.2.7".to_string(), "URGENT: ring this number".to_string(), "192.0.2.8:9000".to_string(), "192.0.2.9:0".to_string()];
+        let kept = only_addresses(&said);
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert!(kept.iter().all(|a| checked(a).as_ref() == Some(a)), "as kept, they read the same again: {kept:?}");
+    }
 
     #[test]
     fn where_a_connection_came_from_is_kept_only_from_swarms_own_port() {

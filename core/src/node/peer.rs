@@ -1796,6 +1796,9 @@ impl<'t> Session<'t> {
 
     /// Where they can be reached now.
     fn on_addresses(&mut self, list: Vec<String>) {
+        // What isn't an address goes no further: not into the log, nor
+        // into the note saying where they've moved.
+        let list = crate::addressbook::only_addresses(&list);
         let addresses = self.t.ctx.paths.addresses();
         let key = self.t.address_key(&self.peer);
         let before = crate::addressbook::told(&addresses, &key);
@@ -1809,7 +1812,11 @@ impl<'t> Session<'t> {
                 v
             };
             if before.is_some_and(|b| routed(&b.addresses) != routed(&list)) {
-                self.t.ctx.moves.locked().push((super::peerdevices::user_name(&self.t.shown()).to_string(), list.clone()));
+                let who = super::peerdevices::user_name(&self.t.shown()).to_string();
+                let mut moves = self.t.ctx.moves.locked();
+                // Only the latest from each: nothing may ever take them.
+                moves.retain(|(name, _)| *name != who);
+                moves.push((who, list.clone()));
             }
         }
     }
