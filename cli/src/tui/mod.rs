@@ -105,7 +105,7 @@ pub fn silence_stderr() {
     }
     if let Some(log) = std::env::var_os("SWARM_LOG") {
         use std::os::unix::io::IntoRawFd;
-        if let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+        if let Ok(file) = swarm_app::paths::open_log(log) {
             unsafe {
                 dup2(file.into_raw_fd(), 2);
             }
@@ -160,7 +160,7 @@ pub fn silence_stderr() {
     let saved = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
     let _ = SAVED_STDERR.set(saved as usize);
     let target = std::env::var_os("SWARM_LOG")
-        .and_then(|log| std::fs::OpenOptions::new().create(true).append(true).open(log).ok())
+        .and_then(|log| swarm_app::paths::open_log(log).ok())
         .or_else(|| std::fs::OpenOptions::new().write(true).open("NUL").ok());
     if let Some(file) = target {
         unsafe {

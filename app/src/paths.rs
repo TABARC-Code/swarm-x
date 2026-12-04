@@ -12,6 +12,17 @@ pub fn dirs_home() -> Option<PathBuf> {
     order.iter().find_map(|name| std::env::var_os(name).filter(|v| !v.is_empty())).map(PathBuf::from)
 }
 
+/// Opens a log to append to, made private to this user if it isn't
+/// there yet: a log names who's been talked to and from where. One
+/// that's there already keeps the permissions it was given.
+pub fn open_log(path: impl AsRef<Path>) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
 /// `path` with a leading `~` replaced by the home folder.
 pub fn expand_home(path: &Path) -> PathBuf {
     if let Ok(rest) = path.strip_prefix("~") {
@@ -98,6 +109,27 @@ pub fn save_folder() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_log_is_private_and_an_old_one_is_left_as_it_was() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("swarm-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let new = dir.join("new.log");
+        writeln!(open_log(&new).unwrap(), "one").unwrap();
+        writeln!(open_log(&new).unwrap(), "two").unwrap();
+        assert_eq!(mode(&new), 0o600);
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "one\ntwo\n");
+        let old = dir.join("old.log");
+        std::fs::write(&old, "").unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o640)).unwrap();
+        open_log(&old).unwrap();
+        assert_eq!(mode(&old), 0o640);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     use std::ffi::OsString;
 
     fn env(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<OsString> {

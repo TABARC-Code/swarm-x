@@ -108,7 +108,7 @@ pub struct LogInjector(std::fs::File);
 
 impl LogInjector {
     pub fn open(path: &str) -> std::io::Result<LogInjector> {
-        std::fs::OpenOptions::new().create(true).append(true).open(path).map(LogInjector)
+        crate::paths::open_log(path).map(LogInjector)
     }
 
     fn say(&mut self, line: String) -> anyhow::Result<()> {

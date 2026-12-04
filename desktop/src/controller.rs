@@ -548,7 +548,7 @@ pub async fn run(ui: crate::Ui, mut actions: mpsc::UnboundedReceiver<Action>, co
         ui.show(move |app, window| snapshot::first_run_preview(app, window, &picture, mirror));
     };
     let Some(identity) = unlock_or_make(&identity_path, &mut actions, &push, &frame).await else { return };
-    let log: swarm_core::node::Logger = match std::env::var_os("SWARM_LOG").and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok()) {
+    let log: swarm_core::node::Logger = match std::env::var_os("SWARM_LOG").and_then(|p| swarm_app::paths::open_log(p).ok()) {
         Some(file) => {
             let file = std::sync::Mutex::new(file);
             std::sync::Arc::new(move |line: String| {
