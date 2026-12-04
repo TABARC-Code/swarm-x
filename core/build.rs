@@ -1,4 +1,6 @@
 // RUSTSEC-2026-0620: the 4.x AVX-512 backend must never be selected.
+// This, .cargo/config.toml and the audit ignore all go once nothing in
+// either lockfile is on curve25519-dalek 4.x.
 // Cargo-fuzz and environment RUSTFLAGS can replace .cargo/config.toml.
 // Check the actual target cfg, not the host architecture.
 fn main() {

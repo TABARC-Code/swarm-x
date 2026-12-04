@@ -106,7 +106,7 @@ jobs:
 
   fuzz-build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -127,5 +127,8 @@ jobs:
         run: |
           set -euo pipefail
           cargo +stable install cargo-fuzz --locked --version '=0.13.2'
-          cargo +nightly fuzz run frame -- -runs=1000 -max_total_time=60
+          for target in $(cargo +nightly fuzz list); do
+            echo "== $target"
+            cargo +nightly fuzz run "$target" -- -runs=20000 -max_total_time=60
+          done
           git diff --exit-code -- Cargo.lock fuzz/Cargo.lock
