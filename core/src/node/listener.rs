@@ -13,8 +13,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// How many incoming connections may be part-way through their
-/// handshake at once.
+/// handshake at once, in all and from any one prefix (so one host
+/// stalling can't take every place).
 const MAX_HANDSHAKES_IN_PROGRESS: usize = 64;
+const MAX_HANDSHAKES_PER_PREFIX: usize = 8;
+/// Past this many (in all, or from the one prefix), a sender first has
+/// to show it can be reached at the address it claims (a QUIC Retry, one
+/// round trip more): forged addresses can't then fill the places.
+const UNPROVEN_HANDSHAKES: usize = 16;
+const UNPROVEN_HANDSHAKES_PER_PREFIX: usize = 2;
+
+fn must_prove_address(validated: bool, all: usize, here: usize) -> bool {
+    !validated && (all >= UNPROVEN_HANDSHAKES || here >= UNPROVEN_HANDSHAKES_PER_PREFIX)
+}
 /// Bound the diagnostic cache even when a large number of distinct
 /// addresses send incompatible handshakes.
 const MAX_INCOMPATIBLE_NOTED: usize = 4096;
@@ -40,11 +51,17 @@ const STRANGER_CONNECTION_LIFETIME: Duration = Duration::from_secs(300);
 /// deliberately slow) can't hold up anyone else's — with a cap on how
 /// many may be part-way at once, past which new ones are turned away.
 pub(super) async fn accept_loop(ctx: Arc<Ctx>, endpoint: quinn::Endpoint) {
-    let handshakes = Arc::new(tokio::sync::Semaphore::new(MAX_HANDSHAKES_IN_PROGRESS));
-    let strangers = StrangerLimits::default();
+    let handshakes = PrefixLimits::default();
+    let strangers = PrefixLimits::default();
     let incompatible_noted: Arc<Mutex<HashSet<IpAddr>>> = Arc::default();
     while let Some(incoming) = endpoint.accept().await {
-        let Ok(permit) = handshakes.clone().try_acquire_owned() else {
+        let remote = transport::canonical(incoming.remote_address());
+        let (all, here) = handshakes.held(remote);
+        if must_prove_address(incoming.remote_address_validated(), all, here) && incoming.may_retry() {
+            let _ = incoming.retry();
+            continue;
+        }
+        let Some(place) = handshakes.admit(remote, MAX_HANDSHAKES_IN_PROGRESS, MAX_HANDSHAKES_PER_PREFIX) else {
             incoming.refuse();
             continue;
         };
@@ -53,7 +70,7 @@ pub(super) async fn accept_loop(ctx: Arc<Ctx>, endpoint: quinn::Endpoint) {
         let incompatible_noted = incompatible_noted.clone();
         tokio::spawn(async move {
             let accepted = transport::accept_incoming(incoming, ctx.keys()).await;
-            drop(permit);
+            drop(place);
             match accepted {
                 Ok(conn) => route_accepted(&ctx, conn, &strangers),
                 Err(err)
@@ -69,41 +86,53 @@ pub(super) async fn accept_loop(ctx: Arc<Ctx>, endpoint: quinn::Endpoint) {
     log!(ctx, "stopped accepting connections: the endpoint closed");
 }
 
-/// Tracks stranger connections against the caps above.
+/// Counts what's held at once by address prefix (an IPv4 address, or
+/// an IPv6 /64), against a cap in all and one for each.
 #[derive(Clone, Default)]
-struct StrangerLimits {
+struct PrefixLimits {
     by_prefix: Arc<Mutex<HashMap<[u8; 8], usize>>>,
 }
 
-/// A stranger connection's place under `StrangerLimits`, given back when
-/// it's dropped.
-struct StrangerSlot {
-    limits: StrangerLimits,
+/// A place under `PrefixLimits`, given back when it's dropped.
+struct Slot {
+    limits: PrefixLimits,
     prefix: [u8; 8],
 }
 
-impl StrangerLimits {
-    fn admit(&self, remote: SocketAddr) -> Option<StrangerSlot> {
-        let prefix: [u8; 8] = match remote.ip() {
-            IpAddr::V6(ip) => ip.octets()[..8].try_into().expect("8 of 16 bytes"),
-            IpAddr::V4(ip) => {
-                let mut p = [0u8; 8];
-                p[..4].copy_from_slice(&ip.octets());
-                p
-            }
-        };
-        let mut by_prefix = self.by_prefix.locked();
-        let total: usize = by_prefix.values().sum();
-        let here = by_prefix.get(&prefix).copied().unwrap_or(0);
-        if total >= MAX_STRANGER_CONNECTIONS || here >= MAX_STRANGER_CONNECTIONS_PER_PREFIX {
-            return None;
+/// `remote` has to be `transport::canonical`, or every IPv4 address
+/// arriving on a dual-stack socket would count as the one prefix.
+fn prefix_of(remote: SocketAddr) -> [u8; 8] {
+    match remote.ip() {
+        IpAddr::V6(ip) => ip.octets()[..8].try_into().expect("8 of 16 bytes"),
+        IpAddr::V4(ip) => {
+            let mut p = [0u8; 8];
+            p[..4].copy_from_slice(&ip.octets());
+            p
         }
-        by_prefix.insert(prefix, here + 1);
-        Some(StrangerSlot { limits: self.clone(), prefix })
     }
 }
 
-impl Drop for StrangerSlot {
+impl PrefixLimits {
+    /// How many are held in all, and from `remote`'s prefix.
+    fn held(&self, remote: SocketAddr) -> (usize, usize) {
+        let by_prefix = self.by_prefix.locked();
+        (by_prefix.values().sum(), by_prefix.get(&prefix_of(remote)).copied().unwrap_or(0))
+    }
+
+    fn admit(&self, remote: SocketAddr, most: usize, most_each: usize) -> Option<Slot> {
+        let prefix = prefix_of(remote);
+        let mut by_prefix = self.by_prefix.locked();
+        let total: usize = by_prefix.values().sum();
+        let here = by_prefix.get(&prefix).copied().unwrap_or(0);
+        if total >= most || here >= most_each {
+            return None;
+        }
+        by_prefix.insert(prefix, here + 1);
+        Some(Slot { limits: self.clone(), prefix })
+    }
+}
+
+impl Drop for Slot {
     fn drop(&mut self) {
         let mut by_prefix = self.limits.by_prefix.locked();
         if let Some(count) = by_prefix.get_mut(&self.prefix) {
@@ -128,7 +157,7 @@ fn peer_name_at_address(ctx: &Ctx, remote: SocketAddr) -> Option<String> {
 /// Where a freshly accepted, authenticated connection goes: to its
 /// peer's task if it's from someone on our list, otherwise to a stranger
 /// responder — if there's room for one.
-fn route_accepted(ctx: &Arc<Ctx>, conn: AuthenticatedConnection, strangers: &StrangerLimits) {
+fn route_accepted(ctx: &Arc<Ctx>, conn: AuthenticatedConnection, strangers: &PrefixLimits) {
     let remote = transport::canonical(conn.connection.remote_address());
     let peer_key = conn.remote_public_key;
     if super::joining::is_offered(ctx, &conn.remote_user) {
@@ -147,7 +176,7 @@ fn route_accepted(ctx: &Arc<Ctx>, conn: AuthenticatedConnection, strangers: &Str
         super::peerdevices::hand_over(ctx, &user, conn);
         return;
     }
-    let Some(slot) = strangers.admit(remote) else {
+    let Some(slot) = strangers.admit(remote, MAX_STRANGER_CONNECTIONS, MAX_STRANGER_CONNECTIONS_PER_PREFIX) else {
         conn.connection.close(0u32.into(), b"busy");
         return;
     };
@@ -218,7 +247,7 @@ fn added_back(ctx: &Arc<Ctx>, key: [u8; 32], name: Option<&displayname::DisplayN
 /// `STRANGER_CONNECTION_LIFETIME`). Public posts only. Their messages
 /// are refused; their introduction becomes a contact request (see
 /// `requests`) unless they're blocked.
-fn spawn_stranger_responder(ctx: Arc<Ctx>, mut conn: AuthenticatedConnection, remote: SocketAddr, slot: StrangerSlot) {
+fn spawn_stranger_responder(ctx: Arc<Ctx>, mut conn: AuthenticatedConnection, remote: SocketAddr, slot: Slot) {
     tokio::spawn(async move {
         let _slot = slot;
         let paths = ctx.paths.clone();
@@ -255,5 +284,57 @@ mod tests {
         }
         assert!(!note_incompatible(&mut noted, IpAddr::V6(std::net::Ipv6Addr::from(MAX_INCOMPATIBLE_NOTED as u128))));
         assert_eq!(noted.len(), MAX_INCOMPATIBLE_NOTED);
+    }
+
+    fn from(address: &str) -> SocketAddr {
+        address.parse().unwrap()
+    }
+
+    #[test]
+    fn one_address_cannot_take_every_place() {
+        let limits = PrefixLimits::default();
+        let loud = from("192.0.2.1:5000");
+        let held: Vec<Slot> = (0..100).filter_map(|_| limits.admit(loud, MAX_HANDSHAKES_IN_PROGRESS, MAX_HANDSHAKES_PER_PREFIX)).collect();
+        assert_eq!(held.len(), MAX_HANDSHAKES_PER_PREFIX);
+        assert_eq!(limits.held(loud), (MAX_HANDSHAKES_PER_PREFIX, MAX_HANDSHAKES_PER_PREFIX));
+        assert!(limits.admit(from("192.0.2.2:5000"), MAX_HANDSHAKES_IN_PROGRESS, MAX_HANDSHAKES_PER_PREFIX).is_some());
+        drop(held);
+        assert_eq!(limits.held(loud), (0, 0));
+    }
+
+    #[test]
+    fn a_crowd_has_to_prove_its_addresses_and_a_lone_caller_does_not() {
+        assert!(!must_prove_address(false, 0, 0));
+        assert!(!must_prove_address(false, 1, 1));
+        assert!(must_prove_address(false, 2, UNPROVEN_HANDSHAKES_PER_PREFIX));
+        assert!(must_prove_address(false, UNPROVEN_HANDSHAKES, 0));
+        assert!(!must_prove_address(true, MAX_HANDSHAKES_IN_PROGRESS, MAX_HANDSHAKES_PER_PREFIX));
+    }
+
+    /// What `accept_loop` asks of a crowded caller is something Swarm's
+    /// own dialling can answer.
+    #[tokio::test]
+    async fn a_caller_asked_to_prove_its_address_still_gets_through() {
+        use crate::identity::Identity;
+        use crate::transport::Keys;
+
+        let server_identity = Identity::generate();
+        let server_key = server_identity.public_key_bytes();
+        let server = transport::bind(from("127.0.0.1:0")).unwrap();
+        let addr = server.local_addr().unwrap();
+        let answering = tokio::spawn(async move {
+            let first = server.accept().await.unwrap();
+            assert!(!first.remote_address_validated() && first.may_retry());
+            first.retry().unwrap();
+            let second = server.accept().await.unwrap();
+            assert!(second.remote_address_validated());
+            let conn = transport::accept_incoming(second, Keys::new_device(&server_identity)).await.unwrap();
+            (server, conn)
+        });
+        let client_identity = Identity::generate();
+        let client = transport::bind(from("127.0.0.1:0")).unwrap();
+        let dialled = transport::dial(&client, addr, Keys::new_device(&client_identity), server_key);
+        let _conn = tokio::time::timeout(Duration::from_secs(5), dialled).await.unwrap().unwrap();
+        answering.await.unwrap();
     }
 }
