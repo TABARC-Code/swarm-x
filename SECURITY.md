@@ -13,6 +13,8 @@ A useful report says which version and platform, what an attacker can do,
 and how to reproduce it. You'll get an answer, and once a fix is out the
 report is published with credit to you, unless you'd rather not be named.
 
+What's been looked at so far, and what hasn't, is in [THREATS.md](THREATS.md).
+
 ## Supported versions
 
 Only the latest version gets security fixes; there are no long-term

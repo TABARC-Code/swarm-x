@@ -42,6 +42,12 @@ codes         Pasted or scanned text: a contact's code, a code for adding
 names         An offered file name: what it's saved as is one safe name.
 mdns          A packet from anyone on the network (swarm_core::mdns):
               read as a query and as an answer.
+picture       A contact's profile picture (app's avatar::decode).
+sound         A call's sound frames into one Opus decoder.
+links         A message looked over for web addresses (app's links).
+roster        Signed group membership entries in any shape: the same
+              group whatever order they come in, and merge_roster never
+              turns away one that counts.
 
 `protocol::fuzz_frame` and `VideoDecoder::check_held` exist only in fuzz
 builds (`#[cfg(fuzzing)]`, which cargo fuzz sets).
@@ -55,6 +61,7 @@ reference_picture_sets_too_long_are_refused_not_overflowed does
 with media/testdata/h265-rps-steps.bin), so it stays fixed without the
 fuzzer.
 
-Not fuzzed: the Noise handshake and QUIC (snow's and quinn's), Opus (C,
-libopus's), the vault (each line is AEAD-sealed: anything altered fails
+Not fuzzed: the Noise handshake and QUIC (snow's and quinn's), the
+inside of libopus (C, not instrumented; "sound" only catches crashes),
+the vault (each line is AEAD-sealed: anything altered fails
 to open before it's parsed).
