@@ -47,6 +47,10 @@ const _: () = assert!(MAX_WINDOW * CHUNK * 3 < crate::protocol::MAX_COVER_QUEUE)
 /// The most offers one peer may have waiting on an answer at once; past
 /// it, new ones are ignored until some are answered.
 pub const MAX_PENDING_OFFERS_PER_PEER: usize = 20;
+/// The most incoming transfers one peer may have open at once, answered
+/// or not: past it, new offers are ignored until some end (they're made
+/// again on the next connection).
+pub const MAX_OPEN_PER_PEER: usize = 1000;
 /// The most finished transfers kept on record (newest first); open ones
 /// are always kept.
 pub const MAX_FINISHED_KEPT: usize = 200;

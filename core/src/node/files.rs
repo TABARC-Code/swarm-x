@@ -329,8 +329,10 @@ impl FileWork {
                     State::Cancelled | State::Failed => back.push(Notice::FileCancel { id, reason: t.note.clone() }),
                 },
                 None => {
-                    let waiting = transfer::load(&store).iter().filter(|t| t.direction == Direction::In && t.peer == self.peer && t.state == State::Offered).count();
-                    if waiting >= transfer::MAX_PENDING_OFFERS_PER_PEER {
+                    let all = transfer::load(&store);
+                    let theirs = || all.iter().filter(|t| t.direction == Direction::In && t.peer == self.peer && !t.state.is_finished());
+                    let waiting = theirs().filter(|t| t.state == State::Offered).count();
+                    if waiting >= transfer::MAX_PENDING_OFFERS_PER_PEER || theirs().count() >= transfer::MAX_OPEN_PER_PEER {
                         return Ok(back);
                     }
                     let name = transfer::sanitise_name(&name);
@@ -633,6 +635,39 @@ mod tests {
         pull.asked = 0;
         *ctx.call_media_at.locked() = Some(Instant::now() - Duration::from_secs(10));
         assert_eq!(work.wants(false).len(), 100, "the call over: its window again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Files taken unasked never wait on an answer, so the cap on those
+    /// waiting doesn't hold them: there's one on all still open too.
+    #[tokio::test]
+    async fn one_peer_has_only_so_many_files_open() {
+        let dir = std::env::temp_dir().join(format!("swarm-files-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = crate::node::Paths::new(&dir);
+        let endpoint = crate::transport::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let me = Arc::new(crate::identity::Identity::generate());
+        let ctx = super::super::new_ctx(me.clone(), me, paths, Arc::new(|_| {}), endpoint, None).unwrap();
+        let (peer, other) = ([7; 32], [8; 32]);
+        let record = |n: u32, state| {
+            let mut id = [0; 16];
+            id[..4].copy_from_slice(&n.to_le_bytes());
+            transfer::Transfer { id, direction: Direction::In, peer, state, size: 1, sha256: [0; 32], created: 0, name: "f".into(), path: dir.clone(), note: String::new(), cleared: false, settled: false }
+        };
+        let mut all: Vec<transfer::Transfer> = (1..transfer::MAX_OPEN_PER_PEER as u32).map(|n| record(n, State::Active)).collect();
+        all.push(record(5000, State::Done));
+        transfer::save_all(&ctx.paths.transfers(), &all).unwrap();
+        let offer = |n: u8| Notice::FileOffer { id: [n; 16], name: "more".into(), size: 1, sha256: [0; 32] };
+        let there = |n: u8| transfer::get(&ctx.paths.transfers(), &[n; 16]).is_some();
+
+        let mut work = FileWork::new(ctx.clone(), peer, peer, "them".into());
+        work.on_notice(offer(201)).unwrap();
+        assert!(there(201), "the last that fits: finished ones don't count");
+        work.on_notice(offer(202)).unwrap();
+        assert!(!there(202), "one too many");
+        FileWork::new(ctx.clone(), other, other, "another".into()).on_notice(offer(203)).unwrap();
+        assert!(there(203), "somebody else isn't held by it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

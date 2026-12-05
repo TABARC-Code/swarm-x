@@ -22,13 +22,19 @@
 //! every one of the user's devices has it, it goes (`prune`).
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::Path;
 
 /// The most pending requests kept at once. Anyone who knows our address
 /// can introduce themselves, so this is a cap against a flood of made-up
-/// keys; past it, the one heard from least recently is dropped — a real
-/// contact keeps retrying (see `node::peer::PeerTask`),
-/// which keeps their `last_seen` fresh.
+/// keys; past it, wherever has the most of them (`origin`) loses the one
+/// heard from least recently there. With no place holding more than
+/// another, that's the stalest of all — a real contact keeps retrying
+/// (see `node::peer::PeerTask`), which keeps their `last_seen` fresh.
+/// Keys are free to make and places to dial from aren't, but someone
+/// with enough of those can still crowd the list.
 pub const MAX_PENDING: usize = 50;
 
 /// The most dismissed lines kept: only there till a dismissal reaches
@@ -122,7 +128,7 @@ pub fn pending(path: &Path) -> std::io::Result<Vec<Request>> {
 /// (`forget`).
 pub fn blocked(path: &Path) -> std::io::Result<Vec<Request>> {
     let mut all: Vec<Request> = load(path)?.into_iter().filter(|r| r.status == Status::Blocked).collect();
-    all.sort_by_key(|r| std::cmp::Reverse(r.last_seen));
+    all.sort_by_key(|r| Reverse(r.last_seen));
     Ok(all)
 }
 
@@ -161,19 +167,36 @@ pub fn record(path: &Path, public_key: [u8; 32], address: &str, now: u64) -> std
     Ok(new)
 }
 
-/// Keeps within `MAX_PENDING` and `MAX_DISMISSED`, the line heard from
-/// or changed least recently going first.
+/// Where a request came from, as `trim` counts it: the first IP written
+/// in its address, port aside, an IPv6 one by its /64 (all one machine
+/// can have to itself). Failing that, the address as written.
+fn origin(address: &str) -> String {
+    match crate::peers::literal_addresses(address).first().map(|a| a.ip().to_canonical()) {
+        Some(IpAddr::V6(ip)) => Ipv6Addr::from_bits(ip.to_bits() & (u128::MAX << 64)).to_string(),
+        Some(ip) => ip.to_string(),
+        None => address.to_string(),
+    }
+}
+
+/// Keeps within `MAX_PENDING` and `MAX_DISMISSED`. Of the requests, the
+/// place with the most loses the one heard from least recently; of the
+/// dismissed lines, the one changed least recently goes.
 fn trim(all: &mut Vec<Request>) {
     for (status, cap) in [(Status::Pending, MAX_PENDING), (Status::Dismissed, MAX_DISMISSED)] {
         while all.iter().filter(|r| r.status == status).count() > cap {
-            let stalest = all
+            let place = |r: &Request| if status == Status::Pending { origin(&r.address) } else { String::new() };
+            let mut held: HashMap<String, usize> = HashMap::new();
+            for r in all.iter().filter(|r| r.status == status) {
+                *held.entry(place(r)).or_default() += 1;
+            }
+            let going = all
                 .iter()
                 .enumerate()
                 .filter(|(_, r)| r.status == status)
-                .min_by_key(|(_, r)| r.last_seen)
+                .min_by_key(|(_, r)| (Reverse(held[&place(r)]), r.last_seen))
                 .map(|(i, _)| i)
                 .expect("over the cap, so at least one");
-            all.remove(stalest);
+            all.remove(going);
         }
     }
 }
@@ -437,5 +460,27 @@ mod tests {
         assert!(keys.contains(&[0; 32]));
         assert!(keys.contains(&[200; 32]));
         assert!(!keys.contains(&[1; 32]), "the one heard from least recently goes");
+    }
+
+    /// Fresh keys cost nothing; fresh places to dial from do. One place
+    /// making up keys crowds out its own, not somebody else's.
+    #[test]
+    fn a_flood_from_one_place_crowds_out_only_itself() {
+        // The same IPv4 address on any port, and anywhere in one IPv6 /64.
+        type From = fn(u8) -> String;
+        let floods: [(&str, From); 2] = [
+            ("v4", |i| format!("203.0.113.9:{}", 4000 + u16::from(i))),
+            ("v6", |i| format!("[2001:db8:1:2::{i:x}]:1977")),
+        ];
+        for (tag, from) in floods {
+            let path = temp_path(&format!("flood-{tag}"));
+            record(&path, [1; 32], "198.51.100.1", 1000).unwrap();
+            for i in 10..10 + MAX_PENDING as u8 + 20 {
+                record(&path, [i; 32], &from(i), 2000 + u64::from(i)).unwrap();
+            }
+            let all = pending(&path).unwrap();
+            assert_eq!(all.len(), MAX_PENDING);
+            assert!(all.iter().any(|r| r.public_key == [1; 32]), "{tag}: the request from elsewhere stays");
+        }
     }
 }
