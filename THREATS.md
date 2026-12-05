@@ -43,6 +43,8 @@ Done by reading the code, writing tests that try to break it, and fuzzing. On Li
 - Text posing as an address could reach the log and a notice.
 - Asks to join through a group could pile up without limit.
 - Group membership entries were stored from anyone who signed them, with no limit.
+- One stranger with made-up keys could push everyone else's contact requests off the list.
+- A contact whose files are saved without asking could have any number open at once.
 - Discovery listened to packets from beyond the local network.
 - Some of Windows' reserved device names got through as file names, and an odd space could leave a name ending in a dot.
 
@@ -50,9 +52,11 @@ Done by reading the code, writing tests that try to break it, and fuzzing. On Li
 
 All the targets in `fuzz/README`, ten minutes each or more, with AddressSanitizer. Two things turned up: the file name above, and a flaw in the first version of the membership fix, which threw away genuine changes that came after a junk entry. Both are fixed and have tests. Ten minutes is a poke, not a siege.
 
-### One limit worth knowing
+### Limits worth knowing
 
-A member who deliberately floods a group with entries hits a ceiling. Past it, devices may not agree on the latest changes. That beats running out of memory, but it isn't tidy.
+- A member who deliberately floods a group with entries fills its ceiling. After that, devices stop taking new changes from anyone but whoever made the group, leaving included, so they may disagree about who's in. Nobody can be removed from a group anyway: with a hostile member, make a new one. Doing better needs a change to how membership is recorded, not a bigger number.
+- Contact requests: one place making up keys now crowds out only itself. Someone with many addresses can still push real requests off the list.
+- Message history has no ceiling. Trimming it would mean throwing your messages away.
 
 ### Not checked
 
