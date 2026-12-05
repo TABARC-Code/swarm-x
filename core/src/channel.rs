@@ -221,6 +221,9 @@ pub const MAX_PREV: usize = 32;
 /// rest). Only entries that verify count.
 pub fn heads(channel: &ChannelId, events: &[RosterEvent]) -> Vec<EventId> {
     let valid: Vec<&RosterEvent> = events.iter().filter(|e| verify_roster_event(channel, e)).collect();
+    // A stranger's entry is never named: others won't have kept it.
+    let signers = could_be_members(channel, valid.iter().copied());
+    let valid: Vec<&RosterEvent> = valid.into_iter().filter(|e| signers.contains(&e.by)).collect();
     let referenced: HashSet<EventId> = valid.iter().flat_map(|e| e.prev.iter().copied()).collect();
     let mut heads: Vec<EventId> = valid.iter().map(|e| event_id(channel, e)).filter(|id| !referenced.contains(id)).collect();
     heads.sort();
@@ -696,6 +699,28 @@ fn note_timers_seen(base: &Path, channel: &ChannelId, events: &[RosterEvent]) ->
     Ok(())
 }
 
+/// The entries that those of `signers` come after, however far back, by
+/// id: whoever signed them, dropping one would drop what names it.
+fn named_by<'a>(channel: &ChannelId, events: impl Iterator<Item = &'a RosterEvent>, signers: &HashSet<[u8; 32]>) -> HashSet<EventId> {
+    let mut by_id: HashMap<EventId, &RosterEvent> = HashMap::new();
+    let mut wanted: Vec<EventId> = Vec::new();
+    for e in events {
+        if signers.contains(&e.by) {
+            wanted.extend_from_slice(&e.prev);
+        }
+        by_id.insert(event_id(channel, e), e);
+    }
+    let mut named = HashSet::new();
+    while let Some(id) = wanted.pop() {
+        if named.insert(id)
+            && let Some(e) = by_id.get(&id)
+        {
+            wanted.extend_from_slice(&e.prev);
+        }
+    }
+    named
+}
+
 /// The most roster entries kept that one key signed, and the most kept
 /// from everyone but the group's maker — far beyond an honest group,
 /// and `work_out` costs the square of how many there are.
@@ -723,8 +748,9 @@ fn could_be_members<'a>(channel: &ChannelId, events: impl Iterator<Item = &'a Ro
 }
 
 /// Merges fetched roster entries in, keeping only ones that verify,
-/// aren't already stored (by `event_id`), and are signed by someone who
-/// could have been in the group, within the limits above. A group with
+/// aren't already stored (by `event_id`), and are either signed by
+/// someone who could have been in the group, within the limits above, or
+/// named by such a one as coming before theirs. A group with
 /// nothing stored yet takes whoever signed: the first thing to arrive is
 /// the entry adding this user, and the rest is fetched after. Returns
 /// the ones that were new here — what's worth passing on.
@@ -737,6 +763,7 @@ pub fn merge_roster(base: &Path, channel: &ChannelId, fetched: &[RosterEvent]) -
     let mut new = Vec::new();
     let fetched: Vec<&RosterEvent> = fetched.iter().filter(|e| verify_roster_event(channel, e)).collect();
     let signers = (!all.is_empty()).then(|| could_be_members(channel, all.iter().chain(fetched.iter().copied())));
+    let named = signers.as_ref().map(|s| named_by(channel, all.iter().chain(fetched.iter().copied()), s)).unwrap_or_default();
     let mut by_one: HashMap<[u8; 32], usize> = HashMap::new();
     for event in &all {
         *by_one.entry(event.by).or_default() += 1;
@@ -745,10 +772,11 @@ pub fn merge_roster(base: &Path, channel: &ChannelId, fetched: &[RosterEvent]) -
     for event in fetched {
         let theirs = event.by != channel.owner;
         let had = by_one.get(&event.by).copied().unwrap_or(0);
-        if signers.as_ref().is_some_and(|s| !s.contains(&event.by))
-            || had >= MOST_ENTRIES_BY_ONE
+        let id = event_id(channel, event);
+        let named = named.contains(&id);
+        if (!named && (signers.as_ref().is_some_and(|s| !s.contains(&event.by)) || had >= MOST_ENTRIES_BY_ONE))
             || (theirs && by_others >= MOST_ENTRIES_BY_OTHERS)
-            || !known.insert(event_id(channel, event))
+            || !known.insert(id)
         {
             continue;
         }
@@ -1052,6 +1080,28 @@ mod tests {
         let carol_in = ev(&channel, &bob, &[&bob_in], &carol, RosterAction::Joined);
         let carol_out = ev(&channel, &carol, &[&carol_in], &carol, RosterAction::Left);
         assert_eq!(merge_roster(&dir, &channel, &[carol_out, carol_in, bob_in]).unwrap().len(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_entry_that_comes_after_a_strangers_still_counts() {
+        // A device that stored a stranger's entry may name it as `prev`:
+        // drop that, and the genuine change goes with it (found by fuzzing).
+        let dir = scratch_dir("after-stranger");
+        let (ann, bob, eve) = (Identity::generate(), Identity::generate(), Identity::generate());
+        let (channel, first) = group(&ann);
+        let junk = ev(&channel, &eve, &[&first], &eve, RosterAction::Left);
+        let deeper = ev(&channel, &eve, &[&junk], &eve, RosterAction::Left);
+        let bob_in = ev(&channel, &ann, &[&deeper], &bob, RosterAction::Joined);
+        merge_roster(&dir, &channel, std::slice::from_ref(&first)).unwrap();
+        // Alone first, then what it names in the catch-up that follows.
+        merge_roster(&dir, &channel, std::slice::from_ref(&bob_in)).unwrap();
+        merge_roster(&dir, &channel, &[junk.clone(), deeper]).unwrap();
+        assert!(is_member(&replay(&channel, &load_roster(&dir, &channel).unwrap()), &bob));
+        // Nothing new made here names a stranger's.
+        let named = ev(&channel, &ann, &[&first], &ann, RosterAction::Timer { seconds: 60 });
+        let stray = ev(&channel, &eve, &[&named], &eve, RosterAction::Left);
+        assert_eq!(heads(&channel, &[first, named.clone(), stray]), [event_id(&channel, &named)]);
         let _ = fs::remove_dir_all(&dir);
     }
 
