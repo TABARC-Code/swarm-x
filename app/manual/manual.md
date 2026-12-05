@@ -441,7 +441,7 @@ The contact gets an offer: Accept… (then choose the folder to save it in), Dec
 - To have files from a contact go straight into a folder without asking, set their files folder on their contact details.
 - Files you receive are saved where you choose, not encrypted, so other programs can open them.
 - On several devices of yours, the offer comes to each of them, and the first to accept takes it. The question goes on the others, and the offer goes from their Transfers: only the device that took it lists it. The sender lists it once too.
-- A contact can have at most 20 offers waiting on you at once.
+- A contact can have at most 20 offers waiting on you at once, and 1000 files open at once in all (those saved without asking count too).
 
 # Link adaptation
 Swarm adjusts calls to whatever the link between you can carry, continuously, without asking.
